@@ -1,0 +1,273 @@
+# Go, .NET 8 and Kotlin/JVM ports graded against the pinned RussianDocsOCR reference submodule.
+#
+# Each port builds against OpenCV 4.13.0 (contour approximation changed in 4.8; goldens encode
+# 4.13) and runs both its unit tests and the reference's conformance suite via:
+#   PYTHONPATH=reference python -m conformance.runner run --port <lang> --ports-file ports.json
+name: ports
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      port:
+        description: Which port to grade
+        required: true
+        default: all
+        type: choice
+        options: [all, go, dotnet, java]
+
+concurrency:
+  group: ports-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENCV_VERSION: 4.13.0
+
+jobs:
+  # ─── Hygiene guard ─────────────────────────────────────────────────────────
+  hygiene:
+    name: hygiene — no binaries or oversized files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Reference submodule is initialized
+        run: |
+          test -f reference/document_processing/models.lock.json
+          test -f reference/conformance/runner/__main__.py
+
+      - name: No binaries or oversized files tracked
+        run: |
+          if git ls-files \
+               | grep -v '^java/gradle/wrapper/gradle-wrapper\.jar$' \
+               | grep -Ei '\.(onnx|npz|jpg|jpeg|png|exe|dll|so|dylib|jar)$'; then
+            echo "FAIL: repository must not carry models, samples or built binaries"
+            exit 1
+          fi
+          BIG=$(git ls-files -s \
+                  | awk '$1 != "160000" {print $4}' \
+                  | while read -r f; do
+                      if [ -f "$f" ] && [ "$(wc -c <"$f")" -gt 1048576 ]; then echo "$f"; fi
+                    done)
+          if [ -n "$BIG" ]; then
+            echo "FAIL: tracked files over 1 MB:"
+            echo "$BIG"
+            exit 1
+          fi
+          echo "repository carries no binaries and nothing over 1 MB"
+
+  # ─── Go ────────────────────────────────────────────────────────────────────
+  go:
+    name: go — unit tests and conformance
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'go' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: go/go.sum
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: reference/requirements.txt
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config curl unzip zlib1g-dev
+
+      - name: Cache the OpenCV build
+        id: opencv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/opencv-go/install
+          key: opencv-go-${{ env.OPENCV_VERSION }}-${{ runner.os }}
+
+      - name: Build OpenCV
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: go/tools/build-opencv.sh ~/opencv-go
+
+      - name: Locate the OpenCV build and reference paths
+        run: |
+          {
+            echo "PKG_CONFIG_PATH=$HOME/opencv-go/install/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+            echo "LD_LIBRARY_PATH=$HOME/opencv-go/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+            echo "RDOCS_MODELS_ROOT=${{ github.workspace }}/reference"
+            echo "RDOCS_REPO_ROOT=${{ github.workspace }}/reference"
+            echo "PYTHONPATH=${{ github.workspace }}/reference"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the reference and ONNX Runtime
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r reference/requirements.txt
+          ort_so="$(python -c 'from pathlib import Path; import onnxruntime as ort; print(Path(ort.__file__).parent / "capi" / f"libonnxruntime.so.{ort.__version__}")')"
+          test -f "$ort_so"
+          printf 'ORT_SO=%s\n' "$ort_so" >> "$GITHUB_ENV"
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: reference/document_processing/models
+          key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
+
+      - name: Fetch model weights
+        working-directory: reference
+        run: python scripts/fetch_models.py --jobs 8
+
+      - name: Build
+        working-directory: go
+        run: ./build.sh
+
+      - name: Unit tests
+        working-directory: go
+        run: |
+          go vet ./...
+          go test ./...
+
+      - name: Conformance
+        run: python -m conformance.runner run --port go --ports-file ports.json
+
+  # ─── .NET ──────────────────────────────────────────────────────────────────
+  dotnet:
+    name: dotnet — unit tests and conformance
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'dotnet' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: reference/requirements.txt
+
+      - name: The native's shared libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgomp1 libatomic1
+          sudo apt-get install -y --no-install-recommends libgtk-3-0 libgdk-pixbuf-2.0-0
+          sudo apt-get install -y --no-install-recommends libpango-1.0-0 libpangocairo-1.0-0
+          sudo apt-get install -y --no-install-recommends libcairo2 libcairo-gobject2 libatk1.0-0
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 libfreetype6 libharfbuzz0b
+          sudo apt-get install -y --no-install-recommends libx11-6 libdrm2
+
+      - name: Export reference paths
+        run: |
+          {
+            echo "RDOCS_MODELS_ROOT=${{ github.workspace }}/reference"
+            echo "RDOCS_REPO_ROOT=${{ github.workspace }}/reference"
+            echo "PYTHONPATH=${{ github.workspace }}/reference"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the reference (the checker is Python)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r reference/requirements.txt
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: reference/document_processing/models
+          key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
+
+      - name: Fetch model weights
+        working-directory: reference
+        run: python scripts/fetch_models.py --jobs 8
+
+      - name: Build and test
+        working-directory: dotnet
+        run: |
+          dotnet build RussianDocs.sln -c Release
+          dotnet test RussianDocs.sln -c Release --no-build
+
+      - name: Conformance
+        run: python -m conformance.runner run --port dotnet --ports-file ports.json
+
+  # ─── Kotlin/JVM ────────────────────────────────────────────────────────────
+  java:
+    name: java — unit tests and conformance
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'java' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: reference/requirements.txt
+
+      - name: Build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build
+          sudo apt-get install -y --no-install-recommends curl unzip
+
+      - name: Cache the OpenCV build
+        id: opencv-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/opencv-build/build
+          key: opencv-java-${{ env.OPENCV_VERSION }}-${{ runner.os }}
+
+      - name: Build OpenCV with the Java bindings
+        if: steps.opencv-cache.outputs.cache-hit != 'true'
+        run: java/tools/build-opencv.sh ~/opencv-build
+
+      - name: Locate the OpenCV build and reference paths
+        run: |
+          {
+            echo "RDOCS_OPENCV_HOME=$HOME/opencv-build/build"
+            echo "RDOCS_MODELS_ROOT=${{ github.workspace }}/reference"
+            echo "RDOCS_REPO_ROOT=${{ github.workspace }}/reference"
+            echo "PYTHONPATH=${{ github.workspace }}/reference"
+          } >> "$GITHUB_ENV"
+
+      - name: Install the reference (the checker is Python)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r reference/requirements.txt
+
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: reference/document_processing/models
+          key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
+
+      - name: Fetch model weights
+        working-directory: reference
+        run: python scripts/fetch_models.py --jobs 8
+
+      - name: Build and test
+        working-directory: java
+        run: ./gradlew --no-daemon build
+
+      - name: Conformance
+        run: python -m conformance.runner run --port java --ports-file ports.json

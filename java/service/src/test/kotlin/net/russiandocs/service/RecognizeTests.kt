@@ -72,12 +72,20 @@ class RecognizeTests {
 
         /** An anonymised repository sample — never anything from outside the repository. */
         val SAMPLE: ByteArray by lazy {
+            val rel = "samples/DL_2011/1_CR_DL_2010.jpg"
+            System.getenv("RDOCS_REPO_ROOT")?.takeIf { it.isNotEmpty() }?.let { root ->
+                val f = File(root, rel)
+                if (f.isFile) return@lazy f.readBytes()
+            }
             var dir: File? = File(".").canonicalFile
-            while (dir != null && !File(dir, "samples/DL_2011/1_CR_DL_2010.jpg").isFile) {
+            while (dir != null) {
+                val direct = File(dir, rel)
+                if (direct.isFile) return@lazy direct.readBytes()
+                val underRef = File(dir, "reference/$rel")
+                if (underRef.isFile) return@lazy underRef.readBytes()
                 dir = dir.parentFile
             }
-            File(requireNotNull(dir) { "samples/ not found above the working directory" },
-                "samples/DL_2011/1_CR_DL_2010.jpg").readBytes()
+            error("samples/ not found above the working directory (set RDOCS_REPO_ROOT or init reference/)")
         }
 
         fun allZero(buffer: ByteArray): Boolean = buffer.all { it == 0.toByte() }

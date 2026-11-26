@@ -1,0 +1,47 @@
+# =============================================================================
+# Build context — ALLOWLIST, not a blocklist.
+#
+# Exclude everything, then explicitly admit the ports and the subset of the
+# `reference/` submodule needed to build the shared SPA, model image, warmup
+# samples and pre-computed seed corpus.
+# =============================================================================
+*
+
+# The ports and the shared models Dockerfile.
+!base/
+!go/
+!dotnet/
+!java/
+
+# Shared assets from the pinned RussianDocsOCR reference submodule.
+!reference/document_processing/
+!reference/web/
+!reference/samples/
+!reference/service/seed_data/
+
+# ---- Re-excluded from the allowlist above ----------------------------------
+reference/web/node_modules
+reference/web/dist
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+reference/service/seed_data/**/*.tmp.*
+reference/document_processing/models/.MigrationPipeline-*/
+
+# Host build output must never enter the container context.
+go/bin/
+**/*.exe
+**/*.dll
+**/*.so
+
+java/**/build/
+java/**/.gradle/
+java/**/.kotlin/
+java/.gradle/
+java/.kotlin/
+
+dotnet/**/bin/
+dotnet/**/obj/
+**/project.assets.json
+**/*.nuget.g.props
+**/*.nuget.g.targets

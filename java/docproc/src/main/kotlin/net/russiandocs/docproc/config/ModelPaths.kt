@@ -60,6 +60,10 @@ public object ModelPaths {
                 if (isLibraryRoot(dir.path)) {
                     return dir.path
                 }
+                val refDir = File(dir, "reference")
+                if (isLibraryRoot(refDir.path)) {
+                    return refDir.path
+                }
                 dir = dir.parentFile
             }
         }

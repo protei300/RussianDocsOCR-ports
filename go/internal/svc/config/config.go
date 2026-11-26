@@ -293,10 +293,12 @@ func (s Settings) RepoRoot() string {
 	if v := os.Getenv("RDOCS_REPO_ROOT"); v != "" {
 		return v
 	}
-	candidates := []string{"."}
+	candidates := []string{".", "reference", "..", filepath.Join("..", "reference")}
 	if exe, err := os.Executable(); err == nil {
 		dir := filepath.Dir(exe)
-		candidates = append(candidates, dir, filepath.Join(dir, ".."),
+		candidates = append(candidates, dir, filepath.Join(dir, "reference"),
+			filepath.Join(dir, ".."), filepath.Join(dir, "..", "reference"),
+			filepath.Join(dir, "..", ".."), filepath.Join(dir, "..", "..", "reference"),
 			filepath.Join(dir, "..", "..", "..", ".."))
 	}
 	candidates = append(candidates, filepath.Join("..", ".."))

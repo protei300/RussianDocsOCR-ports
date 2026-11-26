@@ -48,6 +48,10 @@ func ModelsRoot() (string, error) {
 			if ok, _ := isLibraryRoot(dir); ok {
 				return dir, nil
 			}
+			refDir := filepath.Join(dir, "reference")
+			if ok, _ := isLibraryRoot(refDir); ok {
+				return refDir, nil
+			}
 			parent := filepath.Dir(dir)
 			if parent == dir {
 				break

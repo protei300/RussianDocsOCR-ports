@@ -1,0 +1,41 @@
+RussianDocsOCR-ports — third-party components and scope of the licence
+======================================================================
+
+This repository holds the Go, .NET 8 and Kotlin/JVM ports of RussianDocsOCR
+(https://github.com/protei300/RussianDocsOCR).
+
+1. WHAT THE MIT LICENCE COVERS
+------------------------------
+
+The MIT licence in `LICENSE` covers the source code in this repository
+(`go/`, `dotnet/`, `java/`, `base/`, and root configuration/documentation).
+
+The Python reference implementation, conformance suite, shared frontend (`web/`),
+and trained ONNX model weights live in the companion repository
+`protei300/RussianDocsOCR` (pinned here as the `reference/` git submodule).
+See `reference/NOTICE` for the full scope of the MIT grant on the model weights
+and third-party fonts bundled in `reference/web/`.
+
+2. THIRD-PARTY COMPONENTS INCLUDED IN THIS REPOSITORY
+-----------------------------------------------------
+
+Gradle wrapper, in `java/` — the four files Gradle generates so that the Kotlin
+port builds without a local Gradle install: `gradlew`, `gradlew.bat`,
+`gradle/wrapper/gradle-wrapper.jar`, `gradle/wrapper/gradle-wrapper.properties`:
+
+  * Gradle Wrapper — Apache License 2.0
+    Copyright (c) 2015 the original authors (Gradle)
+    https://github.com/gradle/gradle
+    Licence text: https://www.apache.org/licenses/LICENSE-2.0
+    (the SPDX identifier and the licence notice are in the header of `gradlew` and
+    `gradlew.bat`, unmodified)
+
+These files are redistributed unmodified under Apache-2.0; the MIT licence in
+`LICENSE` does not cover them.
+
+3. SUPPORT
+----------
+
+Developed with the support of the Foundation for Assistance to Small Innovative
+Enterprises (Фонд содействия инновациям, FASIE). Publication under the MIT licence
+is consistent with the terms of that support, confirmed by the copyright holders.

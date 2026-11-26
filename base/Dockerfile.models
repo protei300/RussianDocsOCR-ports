@@ -8,8 +8,8 @@
 # Built once here, every runtime image does `COPY --from=russiandocs-models`
 # and Docker shares the layer.
 #
-# Build (from the repository root):
-#   docker build -f ports/base/Dockerfile.models -t russiandocs-models:latest .
+# Build (from the RussianDocsOCR-ports repository root with `reference/` initialized):
+#   docker build -f base/Dockerfile.models -t russiandocs-models:latest .
 #
 # Tag it with the commit when it matters. The weights change rarely, so a
 # floating `latest` is usually right — but a runtime image built against a
@@ -36,8 +36,8 @@ FROM python:3.12-slim AS fetch
 ARG RDOCS_MODELS_URL=""
 ENV RDOCS_MODELS_URL=${RDOCS_MODELS_URL}
 WORKDIR /src
-COPY document_processing/models.lock.json document_processing/models.lock.json
-COPY document_processing/fetch_models.py document_processing/fetch_models.py
+COPY reference/document_processing/models.lock.json document_processing/models.lock.json
+COPY reference/document_processing/fetch_models.py document_processing/fetch_models.py
 # stdlib only by design — no pip install needed here
 RUN python document_processing/fetch_models.py --jobs 8
 
@@ -45,7 +45,7 @@ FROM scratch AS models
 
 # Only the artifacts. Not samples/, not the Python package: this image is data.
 COPY --from=fetch /src/document_processing/models /models
-COPY document_processing/config /config
+COPY reference/document_processing/config /config
 
 # =============================================================================
 # A stage that can actually run, for verifying the copy.

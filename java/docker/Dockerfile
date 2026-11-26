@@ -41,11 +41,11 @@
 # stage is 10-25 minutes of the build and is cached separately from everything
 # else, which is why it comes first.
 #
-# Build (from the repository root):
-#   docker build -f ports/base/Dockerfile.models -t russiandocs-models:latest .
-#   docker build -f ports/java/docker/Dockerfile --target runtime-cpu -t russiandocs-java:cpu \
+# Build (from the RussianDocsOCR-ports repository root with `reference/` initialized):
+#   docker build -f base/Dockerfile.models -t russiandocs-models:latest .
+#   docker build -f java/docker/Dockerfile --target runtime-cpu -t russiandocs-java:cpu \
 #       --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)" .
-#   docker build -f ports/java/docker/Dockerfile --target runtime-gpu -t russiandocs-java:gpu \
+#   docker build -f java/docker/Dockerfile --target runtime-gpu -t russiandocs-java:gpu \
 #       --build-arg GIT_COMMIT="$(git rev-parse --short HEAD)" .
 #
 # Run:
@@ -162,9 +162,9 @@ RUN set -eu; \
 # =============================================================================
 FROM node:20-slim AS frontend-builder
 WORKDIR /frontend
-COPY web/package.json web/package-lock.json* ./
+COPY reference/web/package.json reference/web/package-lock.json* ./
 RUN npm ci --no-audit --no-fund
-COPY web/ ./
+COPY reference/web/ ./
 RUN npm run build
 # Output: /frontend/dist/
 
@@ -181,21 +181,21 @@ WORKDIR /src
 # independently of the sources. The version catalogue is part of that input:
 # libs.versions.toml IS the version set, so a change to it must invalidate the
 # resolution layer.
-COPY ports/java/gradlew ports/java/settings.gradle.kts ports/java/build.gradle.kts ./ports/java/
-COPY ports/java/gradle/ ./ports/java/gradle/
-COPY ports/java/docproc/build.gradle.kts ./ports/java/docproc/
-COPY ports/java/conform/build.gradle.kts ./ports/java/conform/
-COPY ports/java/service/build.gradle.kts ./ports/java/service/
+COPY java/gradlew java/settings.gradle.kts java/build.gradle.kts ./java/
+COPY java/gradle/ ./java/gradle/
+COPY java/docproc/build.gradle.kts ./java/docproc/
+COPY java/conform/build.gradle.kts ./java/conform/
+COPY java/service/build.gradle.kts ./java/service/
 COPY --from=opencv-builder /opencv-dist/ /opt/opencv/
 
-WORKDIR /src/ports/java
+WORKDIR /src/java
 ENV RDOCS_OPENCV_HOME=/opt/opencv
 RUN chmod +x gradlew && ./gradlew --no-daemon dependencies --configuration runtimeClasspath \
         > /dev/null 2>&1 || true
 
-COPY ports/java/docproc/src/ ./docproc/src/
-COPY ports/java/conform/src/ ./conform/src/
-COPY ports/java/service/src/ ./service/src/
+COPY java/docproc/src/ ./docproc/src/
+COPY java/conform/src/ ./conform/src/
+COPY java/service/src/ ./service/src/
 
 # `-x test` because the tests need the native libraries on a library path the build
 # stage does not set up, and because a container build is not where a test failure
@@ -206,9 +206,9 @@ RUN ./gradlew --no-daemon :service:bootJar -x test
 # that changes, this fails here with a clear message rather than three stages later
 # with a missing ENTRYPOINT.
 RUN set -eu; \
-    test -f /src/ports/java/service/build/dist/rdocs-service.jar \
+    test -f /src/java/service/build/dist/rdocs-service.jar \
         || { echo "FAIL: rdocs-service.jar was not produced"; exit 1; }; \
-    ls -la /src/ports/java/service/build/dist/rdocs-service.jar
+    ls -la /src/java/service/build/dist/rdocs-service.jar
 
 # =============================================================================
 # Stage 4a: the CPU runtime
@@ -224,13 +224,13 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /src/ports/java/service/build/dist/rdocs-service.jar ./rdocs-service.jar
+COPY --from=builder /src/java/service/build/dist/rdocs-service.jar ./rdocs-service.jar
 COPY --from=opencv-builder /opencv-dist/ /opt/opencv/
 COPY --from=frontend-builder /frontend/dist/ ./web/dist/
 COPY --from=russiandocs-models /models/ ./document_processing/models/
 COPY --from=russiandocs-models /config/ ./document_processing/config/
-COPY samples/ ./samples/
-COPY service/seed_data/ ./service/seed_data/
+COPY reference/samples/ ./samples/
+COPY reference/service/seed_data/ ./service/seed_data/
 
 # **KEEP THIS.** It is the assertion that made the Go port's three distro problems
 # findable rather than mysterious: an unresolved soname fails the BUILD, and without
@@ -321,13 +321,13 @@ ENV JAVA_HOME=/opt/java/openjdk \
     PATH=/opt/java/openjdk/bin:$PATH
 
 WORKDIR /app
-COPY --from=builder /src/ports/java/service/build/dist/rdocs-service.jar ./rdocs-service.jar
+COPY --from=builder /src/java/service/build/dist/rdocs-service.jar ./rdocs-service.jar
 COPY --from=opencv-builder /opencv-dist/ /opt/opencv/
 COPY --from=frontend-builder /frontend/dist/ ./web/dist/
 COPY --from=russiandocs-models /models/ ./document_processing/models/
 COPY --from=russiandocs-models /config/ ./document_processing/config/
-COPY samples/ ./samples/
-COPY service/seed_data/ ./service/seed_data/
+COPY reference/samples/ ./samples/
+COPY reference/service/seed_data/ ./service/seed_data/
 
 # Same assertion as the CPU stage. Repeated deliberately: the two runtime images
 # have different bases, and the Go port's GPU image failed the equivalent check

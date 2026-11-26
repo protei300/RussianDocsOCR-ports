@@ -40,10 +40,10 @@
 #     and Central Package Management pins the version in one place.
 #   - no cgo flags, no pkg-config, no SONAME archaeology between distros.
 #
-# Build (from the repository root):
-#   docker build -f ports/base/Dockerfile.models -t russiandocs-models:latest .
-#   docker build -f ports/dotnet/build/Dockerfile --target runtime-cpu -t russiandocs-dotnet:cpu .
-#   docker build -f ports/dotnet/build/Dockerfile --target runtime-gpu -t russiandocs-dotnet:gpu .
+# Build (from the RussianDocsOCR-ports repository root with `reference/` initialized):
+#   docker build -f base/Dockerfile.models -t russiandocs-models:latest .
+#   docker build -f dotnet/build/Dockerfile --target runtime-cpu -t russiandocs-dotnet:cpu .
+#   docker build -f dotnet/build/Dockerfile --target runtime-gpu -t russiandocs-dotnet:gpu .
 #
 # Run:
 #   docker run --rm -p 8004:8004 -e JWT_SECRET=... -e DEFAULT_API_KEY=... russiandocs-dotnet:cpu
@@ -70,7 +70,7 @@
 # =============================================================================
 FROM node:20-slim AS frontend-builder
 WORKDIR /frontend
-COPY web/package.json web/package-lock.json* ./
+COPY reference/web/package.json reference/web/package-lock.json* ./
 
 # A plain `npm ci`: the committed lockfile resolves every tarball from the public
 # registry, so there is nothing to work around. It used to name a private mirror
@@ -80,7 +80,7 @@ COPY web/package.json web/package-lock.json* ./
 # version and `integrity` hash is unchanged, because those hash the tarball
 # contents and do not depend on who served them.
 RUN npm ci --no-audit --no-fund
-COPY web/ ./
+COPY reference/web/ ./
 RUN npm run build
 # Output: /frontend/dist/
 
@@ -103,13 +103,13 @@ WORKDIR /src
 # The project files first, so `restore` caches independently of the sources. The
 # props files are part of that input: Directory.Packages.props IS the version set,
 # so a change to it must invalidate the restore layer.
-COPY ports/dotnet/Directory.Build.props ports/dotnet/Directory.Packages.props ./ports/dotnet/
-COPY ports/dotnet/src/RussianDocs.DocumentProcessing/*.csproj ./ports/dotnet/src/RussianDocs.DocumentProcessing/
-COPY ports/dotnet/src/RussianDocs.Service/*.csproj ./ports/dotnet/src/RussianDocs.Service/
-RUN dotnet restore ports/dotnet/src/RussianDocs.Service/RussianDocs.Service.csproj
+COPY dotnet/Directory.Build.props dotnet/Directory.Packages.props ./dotnet/
+COPY dotnet/src/RussianDocs.DocumentProcessing/*.csproj ./dotnet/src/RussianDocs.DocumentProcessing/
+COPY dotnet/src/RussianDocs.Service/*.csproj ./dotnet/src/RussianDocs.Service/
+RUN dotnet restore dotnet/src/RussianDocs.Service/RussianDocs.Service.csproj
 
-COPY ports/dotnet/src/ ./ports/dotnet/src/
-RUN dotnet publish ports/dotnet/src/RussianDocs.Service/RussianDocs.Service.csproj \
+COPY dotnet/src/ ./dotnet/src/
+RUN dotnet publish dotnet/src/RussianDocs.Service/RussianDocs.Service.csproj \
         -c Release -o /publish --no-restore
 
 # The native assets are the whole reason a .NET image can be this simple, so their
@@ -161,8 +161,8 @@ COPY --from=builder /publish/ ./
 COPY --from=frontend-builder /frontend/dist/ ./web/dist/
 COPY --from=russiandocs-models /models/ ./document_processing/models/
 COPY --from=russiandocs-models /config/ ./document_processing/config/
-COPY samples/ ./samples/
-COPY service/seed_data/ ./service/seed_data/
+COPY reference/samples/ ./samples/
+COPY reference/service/seed_data/ ./service/seed_data/
 
 # **KEEP THIS.** It is what turned "The type initializer threw an exception" into a
 # list of sixteen missing sonames, and it is the same assertion that made the Go
@@ -258,8 +258,8 @@ COPY --from=builder /publish/ ./
 COPY --from=frontend-builder /frontend/dist/ ./web/dist/
 COPY --from=russiandocs-models /models/ ./document_processing/models/
 COPY --from=russiandocs-models /config/ ./document_processing/config/
-COPY samples/ ./samples/
-COPY service/seed_data/ ./service/seed_data/
+COPY reference/samples/ ./samples/
+COPY reference/service/seed_data/ ./service/seed_data/
 
 # Same assertion as the CPU stage. Repeated deliberately: the two runtime images
 # have different bases, and the Go port's GPU image failed the equivalent check

@@ -1,0 +1,20 @@
+{
+  "_comment": [
+    "Registered port implementations in protei300/RussianDocsOCR-ports.",
+    "Run from this repository root after building the port and fetching weights into reference/:",
+    "  PYTHONPATH=reference python -m conformance.runner run --port go --ports-file ports.json",
+    "Placeholders: {ports_root} expands to this repository root; {repo} to reference/; {python} to the checker interpreter."
+  ],
+  "go": {
+    "cmd": ["{ports_root}/go/bin/rdocs-conform"],
+    "note": "Go 1.24+ / cgo / gocv / onnxruntime_go"
+  },
+  "dotnet": {
+    "cmd": ["{ports_root}/dotnet/src/RussianDocs.Conform/bin/Release/net8.0/rdocs-conform"],
+    "note": ".NET 8 / OpenCvSharp4 / Microsoft.ML.OnnxRuntime"
+  },
+  "java": {
+    "cmd": ["java", "-jar", "{ports_root}/java/conform/build/dist/rdocs-conform.jar"],
+    "note": "Kotlin / JDK 21 / OpenCV 4.13.0 JNI / ORT 1.21.1"
+  }
+}

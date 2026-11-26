@@ -137,6 +137,10 @@ public data class Settings(
             if (File(dir, "document_processing/models").isDirectory) {
                 return dir.path
             }
+            val refDir = File(dir, "reference")
+            if (File(refDir, "document_processing/models").isDirectory) {
+                return refDir.path
+            }
             dir = dir.parentFile
         }
         return null

@@ -1,0 +1,26 @@
+# IDE & editor state
+.idea/
+.vscode/
+*.swp
+*.user
+
+# Local service data (contains uploaded documents — never commit!)
+/data/
+.env
+.env.*
+
+# Go build output
+go/bin/
+*.exe
+*.dll
+*.so
+*.dylib
+
+# .NET build output (obj/ records NuGet feed URLs — never commit!)
+[Bb]in/
+[Oo]bj/
+
+# JVM / Gradle build output (fat jars are ~530 MB; gradle-wrapper.jar stays tracked)
+java/**/build/
+java/.gradle/
+java/.kotlin/

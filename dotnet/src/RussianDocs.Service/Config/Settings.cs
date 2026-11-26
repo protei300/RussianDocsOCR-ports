@@ -322,6 +322,11 @@ public sealed record Settings
             {
                 return Path.GetFullPath(candidate);
             }
+            string refDir = Path.Combine(candidate, "reference");
+            if (Directory.Exists(Path.Combine(refDir, "document_processing", "models")))
+            {
+                return Path.GetFullPath(refDir);
+            }
         }
         return null;
     }

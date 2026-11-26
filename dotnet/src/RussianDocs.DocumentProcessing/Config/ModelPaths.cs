@@ -56,6 +56,11 @@ public static class ModelPaths
                 {
                     return dir.FullName;
                 }
+                string refDir = Path.Combine(dir.FullName, "reference");
+                if (IsLibraryRoot(refDir))
+                {
+                    return refDir;
+                }
                 dir = dir.Parent;
             }
         }
