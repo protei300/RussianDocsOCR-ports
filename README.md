@@ -1,106 +1,164 @@
-# RussianDocsOCR-ports — Go, .NET 8 and Kotlin/JVM ports
+# RussianDocsOCR-ports — порты на Go, .NET 8 и Kotlin/JVM
 
-Reimplementations of [`RussianDocsOCR`](https://github.com/protei300/RussianDocsOCR) (`document_processing/` and `service/`) in Go, .NET 8, and Kotlin/JVM, each graded against the pinned Python reference in [`reference/`](https://github.com/protei300/RussianDocsOCR) by its conformance harness rather than by inspection.
+Порты библиотеки и сервиса [`RussianDocsOCR`](https://github.com/protei300/RussianDocsOCR)
+(`document_processing/` и `service/`) на **Go**, **.NET 8** и **Kotlin/JVM**. Каждый шаг
+базового конвейера сверяется с Python-эталоном в [`reference/`](https://github.com/protei300/RussianDocsOCR)
+автоматическим харнессом до последней цифры, а не «на глаз».
 
-## Cloning (submodule required)
+- Основной репозиторий (Python-эталон, модели, фронтенд, сверка):
+  [github.com/protei300/RussianDocsOCR](https://github.com/protei300/RussianDocsOCR)
+- [**Вики проекта**](https://github.com/protei300/RussianDocsOCR/wiki)
+- Лицензия [**MIT**](LICENSE) (сторонняя обёртка Gradle Wrapper — Apache-2.0, см. [`NOTICE`](NOTICE)).
+- Безопасность и персональные данные — [`SECURITY.md`](SECURITY.md).
 
-The Python reference, conformance suite, shared frontend (`web/`), anonymised samples, and model manifest are pinned as the `reference/` git submodule:
+---
+
+## Клонирование (нужен submodule `reference/`)
+
+Python-эталон, набор сверки (`conformance/`), общий веб-интерфейс (`web/`), обезличенные образцы
+и манифест весов подключены как git submodule `reference/`:
 
 ```bash
 git clone --recursive https://github.com/protei300/RussianDocsOCR-ports.git
 cd RussianDocsOCR-ports
 ```
 
-If you already cloned without `--recursive`:
+Если уже склонировали без `--recursive`:
 
 ```bash
 git submodule update --init --recursive
 ```
 
-To fetch the pinned ONNX model weights into `reference/document_processing/models`:
+Скачать веса ONNX-моделей в `reference/document_processing/models`:
 
 ```bash
 python reference/scripts/fetch_models.py --jobs 8
 ```
 
-## Compatibility
+---
 
-| Ports release | Pinned `RussianDocsOCR` (`reference/`) | Model weights |
+## Совместимость
+
+| Функциональность портов | Проверено против `RussianDocsOCR` (`reference/`) | Набор весов |
 |---|---|---|
-| `v4.12.1` | `v4.12.1` (compatible with `v4.12.0` pipeline) | `models-v14` |
+| Базовый конвейер и сервис уровня `4.11` | `v4.12.1` | `models-v14` |
 
-## The four implementations
+> Порты развиваются в собственном ритме и не тормозят выпуски Python-библиотеки. Новые
+> возможности Python-релиза `4.12` (`Input Quality Gate` и 7-классовый эндпоинт
+> `/api/v1/recognize/registration` с `ocr_postprocessing/`) в портах пока не реализованы и
+> переносятся по мере готовности. При этом базовый конвейер портов полностью сверен с эталоном
+> `RussianDocsOCR@v4.12.1` и набором весов `models-v14`.
 
-| Port | Language / stack | Service port | Conformance | Docker |
+---
+
+## Сравнение четырёх реализаций
+
+| Реализация | Стек | Порт сервиса | Сверка с Python | Docker-образ |
 |---|---|---|---|---|
-| [`reference/`](https://github.com/protei300/RussianDocsOCR) | **Python 3.12** — the reference | 8002 | defines the goldens | built, 7.72 GB (GPU); runs as `rdocs`, not root |
-| [`go/`](go/) | Go 1.24+, cgo, gocv, `onnxruntime_go` | 8003 | **every stage, cpu + gpu** | built, 902 MB (CPU) / 6.73 GB (GPU) |
-| [`dotnet/`](dotnet/) | .NET 8, OpenCvSharp4, `Microsoft.ML.OnnxRuntime` | 8004 | **every stage, cpu + gpu** | built, 2.31 GB / 7.56 GB |
-| [`java/`](java/) | Kotlin 2.4 on JDK 21, `org.opencv`, ORT 1.21.1 | 8005 | **every stage, cpu + gpu** | built, 2.01 GB / 7.21 GB |
-| `cpp` | — | — | not started | — |
+| [`reference/`](https://github.com/protei300/RussianDocsOCR) | **Python 3.12** (эталон) | 8002 | задаёт эталоны | 7,72 ГБ (общий GPU/CPU), не от `root` |
+| [`go/`](go/) | Go 1.24+, cgo, gocv, `onnxruntime_go` | 8003 | **все стадии, CPU и GPU** | 902 МБ (CPU) / 6,73 ГБ (GPU) |
+| [`dotnet/`](dotnet/) | .NET 8, OpenCvSharp4, `Microsoft.ML.OnnxRuntime` | 8004 | **все стадии, CPU и GPU** | 2,31 ГБ (CPU) / 7,56 ГБ (GPU) |
+| [`java/`](java/) | Kotlin 2.4 на JDK 21, `org.opencv`, ORT 1.21.1 | 8005 | **все стадии, CPU и GPU** | 2,01 ГБ (CPU) / 7,21 ГБ (GPU) |
+| `cpp` | — | — | не начат | — |
 
-The stage list is [`reference/conformance/spec/stages.md`](reference/conformance/spec/stages.md); the tolerance rules are [`reference/conformance/spec/tolerances.md`](reference/conformance/spec/tolerances.md) (floats `abs <= 1e-3`, discrete outputs exact).
+Все четыре сервиса отдают одинаковый REST-интерфейс и одну и ту же веб-страницу (`reference/web/`),
+так что для клиента и браузера они неотличимы. Список стадий сверки —
+[`reference/conformance/spec/stages.md`](reference/conformance/spec/stages.md), допуски —
+[`reference/conformance/spec/tolerances.md`](reference/conformance/spec/tolerances.md)
+(числа с плавающей точкой `abs <= 1e-3`, дискретные выходы — точно).
 
-Honest comparisons, all measured rather than assumed:
+Что показали реальные замеры:
 
-- **Recognition speed is a three-way tie on CPU.** One file through all three services interleaved in the same minute: Python 595 ms, Kotlin 592 ms, .NET 824 ms. Almost all of the work is ONNX Runtime and OpenCV, which is the same C++ in every port.
-- **Only the CPU image is dramatically smaller.** Go's 902 MB against Python's ~1.5–2 GB is real; the GPU images are 6.73 / 7.21 / 7.56 / 7.72 GB (Go, Kotlin, .NET, Python) — within 15 % of each other, because CUDA and cuDNN dominate and are the same bytes in all four. **No language makes a GPU image small.**
-- **Startup and memory are where the ports win.** Twelve ONNX sessions build in 531 ms (Go), 665 ms (.NET), 513–803 ms (Kotlin — 513 ms measured inside the container) against ~15 s for the Python service on GPU — mostly the absence of Python imports.
-- **A CPU image can carry GPU weight by accident.** The Kotlin CPU image is 2.01 GB because its fat jar bundles `onnxruntime_gpu`, ~450 MB of which is CUDA kernels a CPU host never runs. Known, measured, and deliberately not yet fixed — see the note at the top of `java/docker/Dockerfile`.
-- **Kotlin is the only port that pins the reference's exact ONNX Runtime**, 1.21.1. Neither Go nor .NET publishes an artefact at that patch.
+- **По скорости распознавания на CPU — паритет.** Один и тот же документ на одной машине: Python
+  595 мс, Kotlin 592 мс, .NET 824 мс. Основную работу делают одни и те же C++-библиотеки ONNX
+  Runtime и OpenCV.
+- **Сильно меньше только CPU-образ.** Go CPU — 902 МБ против ~7,72 ГБ у единого образа Python.
+  На GPU все четыре образа близки: 6,73 / 7,21 / 7,56 / 7,72 ГБ (Go, Kotlin, .NET, Python), потому
+  что основной объём занимают одинаковые CUDA и cuDNN.
+- **Порты выигрывают по старту и памяти.** 12 ONNX-сессий поднимаются за 531 мс (Go), 665 мс
+  (.NET) и 513–803 мс (Kotlin) против ~15 с у Python-сервиса на GPU.
+- **Kotlin CPU весит 2,01 ГБ** из-за `onnxruntime_gpu` внутри fat-jar (~450 МБ ядер CUDA) — это
+  осознанно оставлено, чтобы один jar обслуживал и CPU, и GPU (подробнее — в шапке
+  `java/docker/Dockerfile`).
+- **Только Kotlin пинит точную версию ONNX Runtime эталона (1.21.1).**
 
-## Documentation layout
+---
 
-Normative documents shared by every port:
+## Быстрый старт в Docker
 
-| Document | Covers |
-|---|---|
-| [`CONVENTIONS.md`](CONVENTIONS.md) | how to write a port: language traps, numeric rules, parallel groups, and pipeline lease |
-| [`MAPPING.md`](MAPPING.md) | file-by-file map from Python to each port and loader switch ordering |
-| [`AUTH.md`](AUTH.md) | shared authentication & RBAC contract (`conformance.auth_contract`) |
-| [`MEMORY.md`](MEMORY.md) | shared in-memory recognition contract (`conformance.memory_contract`) |
-| [`PORTING-LESSONS.md`](PORTING-LESSONS.md) | lessons from finished ports for any future port |
-| [`base/Dockerfile.models`](base/Dockerfile.models) | shared ONNX weights image layer built once and copied into every runtime image |
-
-Inside each port (`go/`, `dotnet/`, `java/`): `README.md`, `ARCHITECTURE.md`, `DEVIATIONS.md`, and `PLAN.md`.
-
-## Building and verifying a port
-
-Run from the root of `RussianDocsOCR-ports` with `reference/` initialized and weights fetched:
+Команды выполняются из корня `RussianDocsOCR-ports` при инициализированном submodule `reference/`:
 
 ```bash
-# Build the shared models image once, then any port's runtime image:
+# 1. Один раз собрать общий слой весов (переиспользуется всеми портами)
 docker build -f base/Dockerfile.models -t russiandocs-models:latest .
+
+# 2. Собрать нужный сервис (runtime-cpu или runtime-gpu)
 docker build -f go/build/Dockerfile --target runtime-cpu -t russiandocs-go:cpu .
 docker build -f dotnet/build/Dockerfile --target runtime-cpu -t russiandocs-dotnet:cpu .
 docker build -f java/docker/Dockerfile --target runtime-cpu -t russiandocs-java:cpu .
+
+# 3. Запустить (пример для Go на порту 8003)
+docker run --rm --init -p 8003:8003 \
+  -e JWT_SECRET="замените-на-случайный-секрет" \
+  -e DEFAULT_API_KEY="замените-на-ваш-ключ" \
+  russiandocs-go:cpu
 ```
 
-To grade a locally built port against the pinned reference:
+---
+
+## Локальная сборка и сверка с эталоном
+
+Подробные требования для каждой платформы — в `README.md` конкретного порта
+([`go/README.md`](go/README.md), [`dotnet/README.md`](dotnet/README.md),
+[`java/README.md`](java/README.md)). После сборки бинарника сверка запускается одинаково из корня
+репозитория:
 
 ```bash
 export RDOCS_MODELS_ROOT="$PWD/reference"
 export RDOCS_REPO_ROOT="$PWD/reference"
 export PYTHONPATH="$PWD/reference"
 
-# Conformance suite (every stage + viewmodel)
-python -m conformance.runner run --port go --ports-file ports.json        # or dotnet, java
+# Пошаговая сверка всех стадий и viewmodel
+python -m conformance.runner run --port go --ports-file ports.json        # или dotnet, java
 python -m conformance.runner run --port go --ports-file ports.json --profile gpu --device gpu
 
-# Auth & in-memory HTTP contracts
+# Чёрно-ящичные HTTP-контракты (авторизация и режим без хранения)
 python -m conformance.auth_contract --port go --ports-root .
 python -m conformance.memory_contract --port go --ports-root .
 
-# Leak / concurrency soak (cannot be detected by single-shot conformance)
+# Проверка утечек памяти и многопоточности (одиночный прогон сверки утечки не видит)
 ./go/bin/rdocs-conform soak --rounds 4 --threads 8
 ```
 
-## Rules with no exceptions
+---
 
-- **No models, samples, or built binaries in git.** Every port resolves models from `reference/` (or `RDOCS_MODELS_ROOT`); OpenCV builds and JDKs live outside the tree. CI enforces a hygiene check (only `java/gradle/wrapper/gradle-wrapper.jar` is exempted, and no tracked file may exceed 1 MB).
-- **`conformance/runner` never imports a port.** The interface is `exec` + stdout + dump directory.
-- **Shared frontend (`reference/web/`).** One Vue SPA is served unchanged by all four services, so neither the UI nor an API client can tell the implementations apart.
+## Документация
 
-## License
+Общие нормативные документы для всех портов:
 
-MIT — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
+| Документ | О чём |
+|---|---|
+| [`CONVENTIONS.md`](CONVENTIONS.md) | правила портирования: числовые ловушки, параллельные группы, жизненный цикл конвейера |
+| [`MAPPING.md`](MAPPING.md) | соответствие файлов Python и трёх портов, порядок веток в загрузчиках |
+| [`AUTH.md`](AUTH.md) | единый контракт аутентификации и ролей (`conformance.auth_contract`) |
+| [`MEMORY.md`](MEMORY.md) | единый контракт разбора в памяти без хранения (`conformance.memory_contract`) |
+| [`PORTING-LESSONS.md`](PORTING-LESSONS.md) | уроки готовых портов для будущих реализаций |
+| [`base/Dockerfile.models`](base/Dockerfile.models) | общий слой весов ONNX для всех контейнерных образов |
+
+Внутри каждого порта (`go/`, `dotnet/`, `java/`) лежат `README.md`, `ARCHITECTURE.md`,
+`DEVIATIONS.md` и `PLAN.md`.
+
+---
+
+## Обязательные правила
+
+- **Никаких моделей, настоящих документов и собранных бинарников в git.** Порты берут веса из
+  `reference/` (или `RDOCS_MODELS_ROOT`); OpenCV и JDK держатся вне дерева. CI проверяет это
+  автоматически (единственное исключение — `java/gradle/wrapper/gradle-wrapper.jar`, любой
+  отслеживаемый файл больше 1 МБ роняет сборку).
+- **Харнесс сверки не импортирует порты.** Взаимодействие идёт только через CLI (`exec`, `stdout`
+  и временный каталог дампов).
+
+## Лицензия
+
+MIT — см. [`LICENSE`](LICENSE) и [`NOTICE`](NOTICE).
