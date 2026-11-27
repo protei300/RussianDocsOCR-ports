@@ -31,7 +31,7 @@ jobs:
     name: hygiene — no binaries or oversized files
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
@@ -66,16 +66,16 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'go' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: '1.24'
           cache-dependency-path: go/go.sum
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -89,7 +89,7 @@ jobs:
 
       - name: Cache the OpenCV build
         id: opencv-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/opencv-go/install
           key: opencv-go-${{ env.OPENCV_VERSION }}-${{ runner.os }}
@@ -117,7 +117,7 @@ jobs:
           printf 'ORT_SO=%s\n' "$ort_so" >> "$GITHUB_ENV"
 
       - name: Cache model weights
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: reference/document_processing/models
           key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
@@ -145,15 +145,15 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'dotnet' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: '8.0.x'
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -183,7 +183,7 @@ jobs:
           pip install -r reference/requirements.txt
 
       - name: Cache model weights
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: reference/document_processing/models
           key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
@@ -207,18 +207,18 @@ jobs:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'java' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           submodules: true
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           cache: pip
@@ -232,7 +232,7 @@ jobs:
 
       - name: Cache the OpenCV build
         id: opencv-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/opencv-build/build
           key: opencv-java-${{ env.OPENCV_VERSION }}-${{ runner.os }}
@@ -256,7 +256,7 @@ jobs:
           pip install -r reference/requirements.txt
 
       - name: Cache model weights
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: reference/document_processing/models
           key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
