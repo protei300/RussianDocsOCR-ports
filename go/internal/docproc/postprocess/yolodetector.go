@@ -177,10 +177,13 @@ func (y *YoloDetector) decode(out *tensor.Array, ctx Context) ([]Box, error) {
 			continue
 		}
 
-		// xywh -> xyxy, centre-based.
-		cx, cy, w, h := float64(row[0]), float64(row[1]), float64(row[2]), float64(row[3])
+		// xywh -> xyxy, centre-based, in float32 — matching NumPy's float32 array
+		// arithmetic in YOLODetectorPostprocessing.xywh2xyxy before np.concatenate
+		// widens to float64 (a box within 1e-5 px of a .5 boundary rounds differently
+		// if widened before the subtraction/addition).
+		cx, cy, hw, hh := row[0], row[1], row[2]/2, row[3]/2
 		c := cand{
-			box:  [4]float64{cx - w/2, cy - h/2, cx + w/2, cy + h/2},
+			box:  [4]float64{float64(cx - hw), float64(cy - hh), float64(cx + hw), float64(cy + hh)},
 			conf: bestScore,
 			cls:  best,
 		}
