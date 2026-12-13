@@ -600,15 +600,13 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	}
 
 	// ---- stages: borders.segments, borders.canvas -------------------------
-	// max_pages is 2 only for the internal-passport spread; every other type passes 1 so a
-	// background blob can never be stitched in as a second page. A SUBSTRING test of the
-	// raw label, matching the reference.
+	// max_pages is 2 for passport spreads (internal and external passports); every other
+	// type passes 1 so a background blob can never be stitched in as a second page.
 	lowerType := strings.ToLower(meta.DocType)
-	isSpread := strings.Contains(lowerType, "intpassport")
-	// INTPASSPORTADDR matches the "intpassport" substring above (is_spread, so maxPages=2,
-	// matching the reference's own _doc_detector). _register_pages excludes it (pipeline/pages.py::Pipeline._register_pages: `'addr' in doc_type: return`),
-	// and so does the registration branch below.
-	canRegister := isSpread && !strings.Contains(lowerType, "addr")
+	isSpread := isSpreadDocType(meta.DocType)
+	// Template registration is strictly for INTPASSPORT (excluding INTPASSPORTADDR), never
+	// for EXTPASSPORT*, even though EXTPASSPORT* is also a 2-page spread.
+	canRegister := strings.Contains(lowerType, "intpassport") && !strings.Contains(lowerType, "addr")
 	maxPages := 1
 	if isSpread {
 		maxPages = 2
@@ -967,6 +965,12 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 
 	out.Timings = timings.Report()
 	return out, nil
+}
+
+// isSpreadDocType reports whether docType is a two-page passport spread (internal or external).
+func isSpreadDocType(docType string) bool {
+	lower := strings.ToLower(docType)
+	return strings.Contains(lower, "intpassport") || strings.HasPrefix(lower, "extpassport")
 }
 
 // emitFieldChecks computes Results.FieldChecks and emits the `checks` stage - when something was

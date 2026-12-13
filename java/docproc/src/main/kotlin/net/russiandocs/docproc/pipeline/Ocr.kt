@@ -2,7 +2,7 @@ package net.russiandocs.docproc.pipeline
 
 import net.russiandocs.docproc.imaging.Crop
 import net.russiandocs.docproc.imaging.Image
-import net.russiandocs.docproc.modules.OcrEngine
+import net.russiandocs.docproc.modules.OcrReader
 import net.russiandocs.docproc.tensors.Ops
 import kotlin.math.max
 import kotlin.math.min
@@ -93,7 +93,7 @@ public object Ocr {
      * `pipeline/mrz_reading.py::Pipeline._read_mrz`. Never invents a line — it only re-reads a box the detector
      * already found.
      */
-    private fun readMrz(lineIndex: Int, text: String, zone: MrzZone?, latin: OcrEngine): String {
+    private fun readMrz(lineIndex: Int, text: String, zone: MrzZone?, latin: OcrReader): String {
         val trimmed = trimToMrzAlphabet(text)
         if (trimmed.length >= MRZ_LINE_LEN) {
             return trimmed
@@ -141,8 +141,8 @@ public object Ocr {
         fields: List<FieldWords>,
         docType: String,
         options: OcrOptions,
-        cyrillic: OcrEngine,
-        latin: OcrEngine,
+        cyrillic: OcrReader,
+        latin: OcrReader,
         mrzZone: MrzZone? = null,
         /** The form year, the label suffix (`Pipeline._doc_year`); empty when the label has none. */
         docYear: String = "",
@@ -184,6 +184,19 @@ public object Ocr {
                 // No else: a field that is neither Russian, a date, nor English contributes no words. The
                 // reference has the same gap, and a fallback here would invent text.
             }
+            if (docType.lowercase().contains("birthcert") &&
+                fw.label == "Licence_number" &&
+                fw.patches.size >= 2 &&
+                words.isNotEmpty()
+            ) {
+                val (series, fired) = MixedScript.decodeBirthcertSeries(
+                    fw.patches[0], cyrillic, latin, words[0],
+                )
+                if (fired) {
+                    words[0] = series
+                    words = MixedScript.dropBirthcertNumSign(words, true).toMutableList()
+                }
+            }
             words = glueTorn(fw.label, words, fw.lineWordCounts, options)
             output += FieldText(fw.label, words)
         }
@@ -191,8 +204,22 @@ public object Ocr {
         // Joining happens in a SECOND pass, because a field detected twice appends to what the first
         // detection produced — see joinField.
         val joined = HashMap<String, String>()
-        for (field in output) {
-            field.value = joinField(joined, field.label, docType, field.words)
+        val isSts = docType.uppercase().startsWith("STS")
+        for (k in output.indices) {
+            val field = output[k]
+            var value = joinField(joined, field.label, docType, field.words)
+            if (isSts) {
+                val patches = fields[k].patches
+                value = when (field.label) {
+                    "Body_number" -> MixedScript.resolveStsBodyNumber(value, patches, cyrillic)
+                    "Chassis_number" -> MixedScript.resolveStsChassisNumber(value, patches, latin)
+                    "Type_approval" -> MixedScript.resolveStsTypeApproval(value, patches, cyrillic)
+                    else -> value
+                }
+                value = MixedScript.cleanStsOcrField(field.label, value)
+                joined[field.label] = value
+            }
+            field.value = value
         }
         return output
     }

@@ -9,7 +9,19 @@ import net.russiandocs.docproc.pipeline.Device
 import net.russiandocs.docproc.pipeline.OcrTier
 import net.russiandocs.docproc.postprocess.OcrProbs
 import net.russiandocs.docproc.preprocess.Preprocessor
+import net.russiandocs.docproc.tensors.NdArray
 import java.io.File
+
+/**
+ * Minimal OCR reading contract implemented by [OcrEngine], allowing unit tests to mock OCR
+ * calls without loading ONNX models.
+ */
+public interface OcrReader {
+    public val alphabet: List<String>
+    public fun predict(word: Image): String
+    public fun predictRaw(word: Image): NdArray
+    public fun fixErrors(fieldType: String, text: String): String
+}
 
 /**
  * One OCR engine. **ONE type for both scripts**, with a `script` field.
@@ -25,7 +37,7 @@ public class OcrEngine private constructor(
     device: Device,
     threads: Int,
     configKey: String,
-) : AutoCloseable {
+) : OcrReader, AutoCloseable {
 
     private val pre: Preprocessor
     private val decoder: OcrProbs
@@ -47,12 +59,18 @@ public class OcrEngine private constructor(
         session = Session(config.modelPath, device, threads)
     }
 
-    /** Decodes one word crop. */
-    public fun predict(word: Image): String {
+    public override val alphabet: List<String>
+        get() = decoder.alphabet
+
+    /** Runs inference on one word crop and returns the raw softmax tensor (`[1, T, C]`). */
+    public override fun predictRaw(word: Image): NdArray {
         val (tensor, _) = pre.apply(word)
         val raw = session.run(listOf(tensor))
-        return decoder.decode(raw[0])
+        return raw[0]
     }
+
+    /** Decodes one word crop. */
+    public override fun predict(word: Image): String = decoder.decode(predictRaw(word))
 
     /**
      * The per-field text corrections.
@@ -62,7 +80,7 @@ public class OcrEngine private constructor(
      * '22/06/2010' from either. The Cyrillic route needs the repair since birth-certificate dates moved
      * there for the 2018 blank, whose months are spelled out.
      */
-    public fun fixErrors(fieldType: String, text: String): String {
+    public override fun fixErrors(fieldType: String, text: String): String {
         if (script == "cyrillic") {
             if (fieldType in CYR_DATE_FIELDS) {
                 // Rewrites only when the text holds exactly eight digits, so a date spelled out in words

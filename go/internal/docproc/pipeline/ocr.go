@@ -233,6 +233,16 @@ func readMrz(zone *MrzZone, lat *modules.OcrEngine, lineIndex int, text string) 
 func OcrFields(fields []FieldWords, docType, year string, opts OcrOptions,
 	cyr, lat *modules.OcrEngine, zone *MrzZone) ([]FieldText, error) {
 
+	var cyrR, latR ocrReader
+	if cyr != nil {
+		cyrR = cyr
+	}
+	if lat != nil {
+		latR = lat
+	}
+	isBirthcert := strings.Contains(strings.ToLower(docType), "birthcert")
+	isSTS := strings.HasPrefix(strings.ToUpper(docType), "STS")
+
 	out := make([]FieldText, 0, len(fields))
 	for _, fw := range fields {
 		words := []string{}
@@ -294,6 +304,16 @@ func OcrFields(fields []FieldWords, docType, year string, opts OcrOptions,
 				// leave an even-indexed SNILS word unmatched.
 			}
 		}
+		if isBirthcert && fw.Label == "Licence_number" && len(fw.Patches) >= 2 && len(words) > 0 {
+			series, fired, err := decodeBirthcertSeries(fw.Patches[0], cyrR, latR, words[0])
+			if err != nil {
+				return nil, err
+			}
+			if fired {
+				words[0] = series
+				words = dropBirthcertNumSign(words, true)
+			}
+		}
 		out = append(out, FieldText{Label: fw.Label, Words: glueTorn(fw, words, opts)})
 	}
 
@@ -301,7 +321,24 @@ func OcrFields(fields []FieldWords, docType, year string, opts OcrOptions,
 	// ocr.<Field>.words stage, which is what localises a single bad word.
 	joined := map[string]string{}
 	for i := range out {
-		out[i].Value = joinField(joined, out[i].Label, docType, out[i].Words)
+		val := joinField(joined, out[i].Label, docType, out[i].Words)
+		if isSTS {
+			var err error
+			switch out[i].Label {
+			case "Body_number":
+				val, err = resolveStsBodyNumber(val, fields[i].Patches, cyrR)
+			case "Chassis_number":
+				val, err = resolveStsChassisNumber(val, fields[i].Patches, latR)
+			case "Type_approval":
+				val, err = resolveStsTypeApproval(val, fields[i].Patches, cyrR)
+			}
+			if err != nil {
+				return nil, err
+			}
+			val = cleanStsOcrField(out[i].Label, val)
+			joined[out[i].Label] = val
+		}
+		out[i].Value = val
 	}
 	return out, nil
 }

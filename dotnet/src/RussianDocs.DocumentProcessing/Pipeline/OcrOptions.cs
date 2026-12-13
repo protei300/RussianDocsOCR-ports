@@ -225,7 +225,7 @@ public sealed record OcrOptions
         {
             return new OcrOptions
             {
-                NeededSplit = ["Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
+                NeededSplit = ["Last_name_ru", "Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
                     "Special_marks", "Living_region_ru", "Licence_number",
                     "Issue_date", "PTS_number", "Eco_class", "Vehicle_color",
                     "Issue_organization_ru"],

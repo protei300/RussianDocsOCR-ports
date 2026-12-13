@@ -598,7 +598,7 @@ public class Recognizer(
                     results.docConfidence = again.docTypeConfidence
                     results.angle = again.angle
                     results.angleConfidence = again.angleConfidence
-                    if (again.docType.lowercase().contains("intpassport")) {
+                    if (isSpreadDocType(again.docType)) {
                         // The crop above ran while the type was still unknown (one page), so a passport spread
                         // lost its second page before OCR could see it. Now that the type is known, redo the
                         // border detection on the same pre-crop frame, which allows the two-page stitch. Type and
@@ -643,10 +643,9 @@ public class Recognizer(
 
             // ---- stages: borders.segments, borders.canvas -------------------------------------
             //
-            // max_pages is 2 only for the internal-passport spread; every other type passes 1, so a
-            // background blob can never be stitched in.
-            val maxPages = if (meta.docType.startsWith("INTPASSPORT") &&
-                !meta.docType.contains("ADDR")) 2 else 1
+            // max_pages is 2 for booklet spreads (internal and external passports); every other type passes 1,
+            // so a background blob can never be stitched in.
+            val maxPages = if (isSpreadDocType(meta.docType)) 2 else 1
 
             val bordersStart = System.nanoTime()
             val borders = docDetector.predictTransformFull(upright, maxPages)
@@ -1518,6 +1517,20 @@ public class Recognizer(
          * (`Pipeline.DOCUMENT_CROP_MARGIN`).
          */
         public const val DOCUMENT_CROP_MARGIN: Double = 0.03
+
+        /**
+         * True for booklet document types commonly photographed as a two-page spread
+         * (`pipeline/pages.py::is_spread_doctype`).
+         *
+         * Internal passports (including registration-address spreads) and external passports
+         * (`EXTPASSPORT_2003`, `EXTPASSPORTBIO_2007`) are booklets that users often capture open
+         * across two pages; keeping up to 2 segments on the Borders stage prevents discarding the
+         * main data page in favour of the blank opposite page (issue #30).
+         */
+        internal fun isSpreadDocType(docType: String?): Boolean {
+            val lower = (docType ?: "").lowercase()
+            return lower.contains("intpassport") || lower.startsWith("extpassport")
+        }
 
         /** [documentCrop] on a photo of [width] x [height] — pure arithmetic, so it can be pinned without a model. */
         internal fun documentCrop(box: DocBox, width: Int, height: Int): IntArray {

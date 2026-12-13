@@ -30,6 +30,12 @@ public sealed class OcrProbs : IPostprocessor
     private readonly HashSet<int>? _allowed;
     private readonly HashSet<int>? _disallowed;
 
+    /// <summary>The model's full alphabet, as code-point strings (class index = alphabet index + 1).</summary>
+    public IReadOnlyList<string> Alphabet => _alphabet;
+
+    /// <summary>The CTC blank class index (normally 0).</summary>
+    public int BlankIndex => _blankIndex;
+
     /// <summary>
     /// </summary>
     /// <param name="alphabet">The model's FULL alphabet, from <c>model.json</c>.</param>

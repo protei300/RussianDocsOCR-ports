@@ -32,7 +32,7 @@ package pipeline
 // `service/ml/labels.py`: one list in five places, changed in all of them at once.
 func optionsSTS() OcrOptions {
 	return OcrOptions{
-		NeededSplit: []string{"Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
+		NeededSplit: []string{"Last_name_ru", "Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
 			"Special_marks", "Living_region_ru", "Licence_number",
 			"Issue_date", "PTS_number", "Eco_class", "Vehicle_color",
 			"Issue_organization_ru"},
