@@ -584,6 +584,94 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 		return out, nil
 	}
 
+	// ---- borders-first fallback on NONE -----------------------------------
+	// Matches pipeline.py:508-547 and .NET Recognizer.cs:636-695: a strong
+	// perspective or small crop can push the raw-frame embedding past the
+	// NONE threshold while the same classifier reads the border-cropped
+	// document confidently. Costs one extra DocDetector run on NONE frames only.
+	var fallbackCanvas imaging.Image
+	hasFallbackCanvas := false
+	if meta.DocType == "NONE" {
+		var det0 modules.DocDetectorResult
+		if err := timings.Time(StageDocDetector, func() (e error) {
+			det0, e = r.borders.PredictTransform(upright, 1)
+			return
+		}); err != nil {
+			return fail(err)
+		}
+		out.owned = append(out.owned, det0.Canvas)
+		out.owned = append(out.owned, det0.Pages...)
+		fallbackCanvas = det0.Canvas
+		hasFallbackCanvas = true
+		if len(det0.Segments) > 0 {
+			var again modules.DocTypeResult
+			var reUpright imaging.Image
+			if err := timings.Time(StageDocTypeAngle, func() (e error) {
+				again, reUpright, e = r.doctype.PredictTransform(det0.Canvas)
+				return
+			}); err != nil {
+				return fail(err)
+			}
+			meta = again
+			out.DocType = again.DocType
+			out.DocConfidence = again.DocTypeConfidence
+			out.Angle = again.Angle
+			out.AngleConfidence = again.AngleConfidence
+			if isSpreadDocType(again.DocType) {
+				// The fallback crop ran with maxPages=1; now that we know it is a
+				// two-page spread, redo border detection on the pre-crop frame with
+				// maxPages=2 and apply the recovered quarter-turn angle.
+				if opts.Scrub {
+					reUpright.Zero()
+				}
+				_ = reUpright.Close()
+				var det2 modules.DocDetectorResult
+				if err := timings.Time(StageDocDetector, func() (e error) {
+					det2, e = r.borders.PredictTransform(upright, 2)
+					return
+				}); err != nil {
+					return fail(err)
+				}
+				out.owned = append(out.owned, det2.Canvas)
+				out.owned = append(out.owned, det2.Pages...)
+				geo = geo.Then(det2.Geometry).Then(geometry.QuarterTurns{
+					Width: det2.Canvas.Width(), Height: det2.Canvas.Height(),
+					Turns: again.Angle / 90,
+				})
+				turned := det2.Canvas.Clone()
+				for i := 0; i < again.Angle/90; i++ {
+					next := imaging.Rotate90CCW(turned)
+					if opts.Scrub {
+						turned.Zero()
+					}
+					_ = turned.Close()
+					turned = next
+				}
+				upright = turned
+				out.owned = append(out.owned, upright)
+			} else {
+				geo = geo.Then(det0.Geometry).Then(geometry.QuarterTurns{
+					Width: det0.Canvas.Width(), Height: det0.Canvas.Height(),
+					Turns: again.Angle / 90,
+				})
+				upright = reUpright
+				out.owned = append(out.owned, upright)
+			}
+		}
+	}
+	if meta.DocType == "NONE" {
+		out.Quality = map[string]any{"DocConf": meta.DocTypeConfidence}
+		if hasFallbackCanvas {
+			out.Canvas = fallbackCanvas.Clone()
+		} else {
+			out.Canvas = upright.Clone()
+		}
+		out.HasCanvas = true
+		out.Geometry = geo
+		out.Timings = timings.Report()
+		return out, nil
+	}
+
 	// ---- stage: quality ---------------------------------------------------
 	groupStart := time.Now()
 	quality, qualityTimes, err := r.runQuality(upright, meta.DocTypeConfidence)
@@ -600,15 +688,13 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	}
 
 	// ---- stages: borders.segments, borders.canvas -------------------------
-	// max_pages is 2 only for the internal-passport spread; every other type passes 1 so a
-	// background blob can never be stitched in as a second page. A SUBSTRING test of the
-	// raw label, matching the reference.
+	// max_pages is 2 for passport spreads (internal and external passports); every other
+	// type passes 1 so a background blob can never be stitched in as a second page.
 	lowerType := strings.ToLower(meta.DocType)
-	isSpread := strings.Contains(lowerType, "intpassport")
-	// INTPASSPORTADDR matches the "intpassport" substring above (is_spread, so maxPages=2,
-	// matching the reference's own _doc_detector). _register_pages excludes it (pipeline/pages.py::Pipeline._register_pages: `'addr' in doc_type: return`),
-	// and so does the registration branch below.
-	canRegister := isSpread && !strings.Contains(lowerType, "addr")
+	isSpread := isSpreadDocType(meta.DocType)
+	// Template registration is strictly for INTPASSPORT (excluding INTPASSPORTADDR), never
+	// for EXTPASSPORT*, even though EXTPASSPORT* is also a 2-page spread.
+	canRegister := strings.Contains(lowerType, "intpassport") && !strings.Contains(lowerType, "addr")
 	maxPages := 1
 	if isSpread {
 		maxPages = 2
@@ -967,6 +1053,12 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 
 	out.Timings = timings.Report()
 	return out, nil
+}
+
+// isSpreadDocType reports whether docType is a two-page passport spread (internal or external).
+func isSpreadDocType(docType string) bool {
+	lower := strings.ToLower(docType)
+	return strings.Contains(lower, "intpassport") || strings.HasPrefix(lower, "extpassport")
 }
 
 // emitFieldChecks computes Results.FieldChecks and emits the `checks` stage - when something was

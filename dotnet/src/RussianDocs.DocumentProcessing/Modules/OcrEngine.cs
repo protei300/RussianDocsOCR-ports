@@ -16,6 +16,18 @@ public enum OcrTier
 }
 
 /// <summary>
+/// Minimal OCR reader contract implemented by <see cref="OcrEngine"/> so mixed-script resolvers
+/// can be unit-tested without loading ONNX weights.
+/// </summary>
+public interface IOcrReader
+{
+    IReadOnlyList<string> Alphabet { get; }
+    string Predict(Image word);
+    NdArray PredictProbs(Image word);
+    string FixErrors(string fieldType, string text);
+}
+
+/// <summary>
 /// One OCR engine. **ONE type for both scripts**, with a <c>script</c> field.
 ///
 /// <para>
@@ -25,7 +37,7 @@ public enum OcrTier
 /// extra places for them to drift apart.
 /// </para>
 /// </summary>
-public sealed class OcrEngine : IDisposable
+public sealed class OcrEngine : IOcrReader, IDisposable
 {
     /// <summary>Cyrillic name fields, which get their leading dots stripped.</summary>
     private static readonly string[] RuNameFields =
@@ -84,13 +96,19 @@ public sealed class OcrEngine : IDisposable
         _session = new Session(config.ModelPath, device, threads);
     }
 
-    /// <summary>Decodes one word crop.</summary>
-    public string Predict(Image word)
+    /// <summary>The model's full alphabet, as code-point strings (class index = alphabet index + 1).</summary>
+    public IReadOnlyList<string> Alphabet => _decoder.Alphabet;
+
+    /// <summary>Runs the OCR model on one word crop and returns raw softmax probabilities.</summary>
+    public NdArray PredictProbs(Image word)
     {
         (NdArray tensor, Meta _) = _pre.Apply(word);
         NdArray[] raw = _session.Run([tensor]);
-        return _decoder.Decode(raw[0]);
+        return raw[0];
     }
+
+    /// <summary>Decodes one word crop.</summary>
+    public string Predict(Image word) => _decoder.Decode(PredictProbs(word));
 
     /// <summary>
     /// The per-field text corrections.

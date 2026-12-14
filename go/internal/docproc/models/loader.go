@@ -131,6 +131,20 @@ func (m *Model) Predict(img imaging.Image) ([]postprocess.Result, error) {
 	return results, nil
 }
 
+// PredictRaw runs the preprocessor and session without post-processing, returning the raw
+// output tensors. Port of UnifiedModel.predict_fv, used by dual-script OCR CTC Viterbi.
+func (m *Model) PredictRaw(img imaging.Image) ([]*tensor.Array, error) {
+	if len(m.pre) != 1 {
+		return nil, fmt.Errorf("models: %s has %d inputs; PredictRaw handles one",
+			m.Config.Name, len(m.pre))
+	}
+	in, _, err := m.pre[0].Apply(img)
+	if err != nil {
+		return nil, err
+	}
+	return m.session.Run([]*tensor.Array{in})
+}
+
 // newPreprocessor dispatches on Inputs[i].Type.
 //
 // Cases are in the order of Python's `match` in ModelLoader.__load_preprocess, and the

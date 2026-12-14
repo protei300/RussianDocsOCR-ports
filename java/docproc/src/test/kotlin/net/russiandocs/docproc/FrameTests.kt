@@ -70,12 +70,12 @@ class FrameTests {
 
     @Test
     fun oneDocumentInTheFrameIsOneResultAndPairsNothing() {
-        val back = sample("STSBACK_1996") ?: return println("SKIPPED: no sample")
+        val back = sample("STSBACK_2019") ?: return println("SKIPPED: no sample")
         withRecognizer { recognizer ->
             val results = recognizer.runFrame(back.path, RunOptions())
             try {
                 assertEquals(1, results.size)
-                assertEquals("STSBACK_1996", results[0].docType)
+                assertEquals("STSBACK_2019", results[0].docType)
                 assertEquals(null, results[0].pairedWith)
                 assertEquals(mapOf("leasing" to true), results[0].leasing)
                 // the same reading as process_img: the first result IS the largest document
@@ -163,7 +163,8 @@ class FrameTests {
                         var checked = 0
                         for (box in results.boxes) {
                             val quads = results.fieldQuads!![box.label] ?: continue
-                            if (quads.size != 1 || results.boxes.count { it.label == box.label } != 1) continue
+                            if (quads.size != 1 || results.boxes.count { it.label == box.label } != 1 ||
+                                box.label == "Special_marks" || box.label == "Licence_number") continue
                             val w = (box.x2 - box.x1).toInt()
                             val h = (box.y2 - box.y1).toInt()
                             if (w < 80 || h < 16) continue

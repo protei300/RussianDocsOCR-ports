@@ -130,11 +130,13 @@ public sealed class YoloDetector(string[] labels, double iou, double cls, NmsMod
                 continue;
             }
 
-            double cx = row[0], cy = row[1], w = row[2], h = row[3];
+            // xywh -> xyxy in float32, matching NumPy's float32 array arithmetic in
+            // YOLODetectorPostprocessing.xywh2xyxy before np.concatenate widens to float64.
+            float cx = row[0], cy = row[1], hw = row[2] / 2f, hh = row[3] / 2f;
             var box = new Box
             {
-                X1 = cx - w / 2, Y1 = cy - h / 2,
-                X2 = cx + w / 2, Y2 = cy + h / 2,
+                X1 = cx - hw, Y1 = cy - hh,
+                X2 = cx + hw, Y2 = cy + hh,
                 Conf = bestScore, Cls = best,
             };
             if (segLen > 0)

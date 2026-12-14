@@ -75,6 +75,19 @@ public static class Ocr
                 // No else: a field that is neither Russian, a date, nor English contributes no words.
                 // The reference has the same gap, and a fallback here would invent text.
             }
+            if (docType.Contains("birthcert", StringComparison.OrdinalIgnoreCase)
+                && fw.Label == "Licence_number"
+                && fw.Patches.Count >= 2
+                && words.Count > 0)
+            {
+                (string series, bool fired) = MixedScript.DecodeBirthcertSeries(
+                    fw.Patches[0], cyrillic, latin, words[0]);
+                if (fired)
+                {
+                    words[0] = series;
+                    words = MixedScript.DropBirthcertNumSign(words, true);
+                }
+            }
             // Words a line break tore apart are glued back, for the fields the options name; the stage
             // and the join both see the glued words (`_glue_torn` runs before `_join_field`).
             output.Add(new FieldText
@@ -87,9 +100,24 @@ public static class Ocr
         // Joining happens in a SECOND pass, because a field detected twice appends to what the first
         // detection produced — see JoinField.
         var joined = new Dictionary<string, string>(StringComparer.Ordinal);
-        foreach (FieldText field in output)
+        bool isSts = docType.StartsWith("STS", StringComparison.OrdinalIgnoreCase);
+        for (int k = 0; k < output.Count; k++)
         {
-            field.Value = JoinField(joined, field.Label, docType, field.Words);
+            FieldText field = output[k];
+            string value = JoinField(joined, field.Label, docType, field.Words);
+            if (isSts)
+            {
+                value = field.Label switch
+                {
+                    "Body_number" => MixedScript.ResolveStsBodyNumber(value, fields[k].Patches, cyrillic),
+                    "Chassis_number" => MixedScript.ResolveStsChassisNumber(value, fields[k].Patches, latin),
+                    "Type_approval" => MixedScript.ResolveStsTypeApproval(value, fields[k].Patches, cyrillic),
+                    _ => value,
+                };
+                value = MixedScript.CleanStsOcrField(field.Label, value);
+                joined[field.Label] = value;
+            }
+            field.Value = value;
         }
         return output;
     }

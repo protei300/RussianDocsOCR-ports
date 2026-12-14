@@ -25,7 +25,7 @@ public class OcrProbs(
      * BMP — but it would break silently the first time one is not. Splitting by code point costs nothing at
      * construction and cannot be wrong.
      */
-    private val alphabet: List<String> = alphabet.let { text ->
+    public val alphabet: List<String> = alphabet.let { text ->
         require(text.isNotEmpty()) { "postprocess: OCRProbs needs an Alphabet" }
         val out = ArrayList<String>(text.length)
         var i = 0

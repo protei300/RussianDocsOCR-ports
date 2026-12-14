@@ -542,6 +542,20 @@ public sealed class Recognizer : IDisposable
     private static readonly (string Front, string Back)[] PairedSides = [("STS", "STSBACK")];
 
     /// <summary>
+    /// True for booklet document types commonly photographed as a two-page spread
+    /// (<c>is_spread_doctype</c>, GitHub issue #30). Internal passports (including
+    /// registration-address spreads) and external passports (<c>EXTPASSPORT_2003</c>,
+    /// <c>EXTPASSPORTBIO_2007</c>) keep up to 2 segments on the Borders stage so the main data page
+    /// is not discarded in favour of the blank opposite page.
+    /// </summary>
+    public static bool IsSpreadDocType(string? docType)
+    {
+        string lower = (docType ?? "").ToLowerInvariant();
+        return lower.Contains("intpassport", StringComparison.Ordinal)
+            || lower.StartsWith("extpassport", StringComparison.Ordinal);
+    }
+
+    /// <summary>
     /// Everything after the documents are found: prepare the crop of the chosen one (the whole frame when
     /// none), then type, borders, fields, reading. Port of <c>_read_document</c> + <c>_process_document</c>.
     /// </summary>
@@ -637,7 +651,7 @@ public sealed class Recognizer : IDisposable
                         results.DocConfidence = again.DocTypeConfidence;
                         results.Angle = again.Angle;
                         results.AngleConfidence = again.AngleConfidence;
-                        if (again.DocType.Contains("intpassport", StringComparison.OrdinalIgnoreCase))
+                        if (IsSpreadDocType(again.DocType))
                         {
                             // The fallback crop above ran while the type was still unknown (max_pages=1),
                             // so a two-page passport spread lost its second page before OCR could see it.
@@ -691,10 +705,9 @@ public sealed class Recognizer : IDisposable
             }
 
             // ---- stages: borders.segments, borders.canvas ------------------------------------
-            // max_pages is 2 only for the internal-passport spread; every other type passes 1, so a
-            // background blob can never be stitched in.
-            int maxPages = meta.DocType.Contains("intpassport", StringComparison.OrdinalIgnoreCase)
-                ? 2 : 1;
+            // max_pages is 2 for booklet passports (internal & external spreads); every other type
+            // passes 1, so a background blob can never be stitched in.
+            int maxPages = IsSpreadDocType(meta.DocType) ? 2 : 1;
 
             (Image canvas, List<Point[]>? segments, IMap bordersMap) = timings.Time(Timings.DocDetector,
                 () => _docDetector.PredictTransform(upright, maxPages));

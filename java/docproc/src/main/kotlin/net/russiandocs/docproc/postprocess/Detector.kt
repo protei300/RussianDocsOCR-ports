@@ -168,15 +168,17 @@ public class YoloDetector(
                 }
             }
 
-            val cx = data[base].toDouble()
-            val cy = data[base + 1].toDouble()
-            val w = data[base + 2].toDouble()
-            val h = data[base + 3].toDouble()
+            // xywh -> xyxy in float32, matching NumPy's float32 array arithmetic in
+            // YOLODetectorPostprocessing.xywh2xyxy before np.concatenate widens to float64.
+            val cx = data[base]
+            val cy = data[base + 1]
+            val hw = data[base + 2] / 2f
+            val hh = data[base + 3] / 2f
             val box = Box().also {
-                it.x1 = cx - w / 2
-                it.y1 = cy - h / 2
-                it.x2 = cx + w / 2
-                it.y2 = cy + h / 2
+                it.x1 = (cx - hw).toDouble()
+                it.y1 = (cy - hh).toDouble()
+                it.x2 = (cx + hw).toDouble()
+                it.y2 = (cy + hh).toDouble()
                 it.conf = bestScore
                 it.cls = best
             }

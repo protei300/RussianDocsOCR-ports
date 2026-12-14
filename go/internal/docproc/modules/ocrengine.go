@@ -122,6 +122,48 @@ func (e *OcrEngine) Predict(patch imaging.Image) (string, error) {
 	return text.Text, nil
 }
 
+// PredictProbs runs the OCR model without CTC post-processing and returns the raw softmax
+// probability matrix flattened in row-major [T, C] order along with its dimensions (T, C).
+// Port of OCRUnified.predict_fv, used by dual-script birth-certificate series decoding.
+func (e *OcrEngine) PredictProbs(patch imaging.Image) ([]float32, int, int, error) {
+	raw, err := e.model.PredictRaw(patch)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	if len(raw) != 1 {
+		return nil, 0, 0, fmt.Errorf("modules: %s OCR returned %d raw outputs, want 1",
+			e.script, len(raw))
+	}
+	data, err := raw[0].AsFloat32()
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	shape := raw[0].Shape
+	if len(shape) == 3 {
+		// Only the first batch element, mirroring postprocess/ocrprobs.go and Python's raw[0][0].
+		shape = shape[1:]
+	}
+	if len(shape) != 2 {
+		return nil, 0, 0, fmt.Errorf("modules: %s OCR expects [T,C] or [1,T,C], got %v",
+			e.script, raw[0].Shape)
+	}
+	steps, classes := shape[0], shape[1]
+	if steps*classes > len(data) {
+		return nil, 0, 0, fmt.Errorf("modules: %s OCR shape %v exceeds buffer of %d floats",
+			e.script, raw[0].Shape, len(data))
+	}
+	return data[:steps*classes], steps, classes, nil
+}
+
+// Alphabet returns the model's full character alphabet as runes (1-based in the CTC output,
+// since class 0 is blank).
+func (e *OcrEngine) Alphabet() []rune {
+	if e.model == nil || e.model.Config == nil || len(e.model.Config.Outputs) == 0 {
+		return nil
+	}
+	return []rune(e.model.Config.Outputs[0].Alphabet)
+}
+
 // FixErrors applies the field-specific corrections for this engine's script.
 //
 // Split by script and not by field alone: the same field name can reach either engine,

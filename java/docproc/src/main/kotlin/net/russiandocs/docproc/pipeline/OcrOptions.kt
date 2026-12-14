@@ -213,7 +213,7 @@ public data class OcrOptions(
          * words, since no OCR alphabet has a space.
          */
         private val STS = OcrOptions(
-            neededSplit = listOf("Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
+            neededSplit = listOf("Last_name_ru", "Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type",
                 "Special_marks", "Living_region_ru", "Licence_number",
                 "Issue_date", "PTS_number", "Eco_class", "Vehicle_color",
                 "Issue_organization_ru"),
