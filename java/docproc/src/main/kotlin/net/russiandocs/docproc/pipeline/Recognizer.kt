@@ -707,6 +707,7 @@ public class Recognizer(
                 deskewed = results.own(turned)
                 bordersGeometry = Chain(listOf(borders.geometry)).then(rotation)
             }
+            val preBordersGeometry = geometry
             geometry = geometry.then(bordersGeometry)
             results.geometry = geometry
             results.timings[TIMING_DESKEW] = (System.nanoTime() - deskewStart) / 1e9
@@ -773,9 +774,30 @@ public class Recognizer(
                 // word split, as in `_process_document`.
                 var address: AddressReading? = null
                 if (ocrOptions.hasAddress) {
+                    var addrCanvas = deskewed
                     val addressStart = System.nanoTime()
-                    val read = AddressPath.read(deskewed, addressLines, addressTextKind, words, cyrillic, latin) {
+                    var read = AddressPath.read(deskewed, addressLines, addressTextKind, words, cyrillic, latin) {
                         results.toInput(it)
+                    }
+                    if (read.lines.isEmpty() &&
+                        deskewed.width.toLong() * deskewed.height.toLong() * 4L < upright.width.toLong() * upright.height.toLong() * 3L
+                    ) {
+                        // Borders can drop the stamped page of a bright flat two-page registration spread
+                        // (keeping the empty opposite page and rejecting the stamp box by area ratio).
+                        // Retry address lines on the pre-borders upright image before the paper-texture
+                        // NONE gate; blank paper still yields zero lines.
+                        val savedGeometry = results.geometry
+                        results.geometry = preBordersGeometry
+                        val retry = AddressPath.read(upright, addressLines, addressTextKind, words, cyrillic, latin) {
+                            results.toInput(it)
+                        }
+                        if (retry.lines.isNotEmpty()) {
+                            read = retry
+                            addrCanvas = upright
+                            results.canvas = upright
+                        } else {
+                            results.geometry = savedGeometry
+                        }
                     }
                     results.timings[TIMING_ADDRESS_LINES] = (System.nanoTime() - addressStart) / 1e9
                     results.address = read
@@ -794,7 +816,7 @@ public class Recognizer(
                     results.ocr["Address_has_handwritten"] = if (read.hasHandwritten) "True" else "False"
 
                     val stampsStart = System.nanoTime()
-                    registrationStamps?.let { Stamps.read(deskewed, it, read) { points -> results.toInput(points) } }
+                    registrationStamps?.let { Stamps.read(addrCanvas, it, read) { points -> results.toInput(points) } }
                     results.timings[TIMING_REGISTRATION_STAMPS] = (System.nanoTime() - stampsStart) / 1e9
                     address = read
 

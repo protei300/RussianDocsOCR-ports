@@ -809,6 +809,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	}
 	// Where the canvas lies on the image passed to Run: the chain so far, then the border stage'"'"'s
 	// own map (Pipeline._canvas(self._borders_geometry())).
+	preBordersGeo := geo
 	geo = geo.Then(detGeo)
 	out.Geometry = geo
 
@@ -886,6 +887,34 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 			return
 		}); err != nil {
 			return fail(err)
+		}
+		if len(out.Address.Lines) == 0 &&
+			int64(deskewed.Width())*int64(deskewed.Height())*4 < int64(upright.Width())*int64(upright.Height())*3 {
+			// Borders can drop the stamped page of a bright flat two-page registration spread
+			// (keeping the empty opposite page and rejecting the stamp box by area ratio).
+			// Retry address lines on the pre-borders upright image before the paper-texture
+			// NONE gate; blank paper still yields zero lines.
+			savedGeo := out.Geometry
+			out.Geometry = preBordersGeo
+			var retry *AddressResult
+			if err := timings.Time(StageAddressLines, func() (e error) {
+				retry, e = r.readAddress(upright, out.ToInput, opts.Scrub)
+				return
+			}); err != nil {
+				out.Geometry = savedGeo
+				return fail(err)
+			}
+			if retry != nil && len(retry.Lines) > 0 {
+				out.Address = retry
+				if opts.Scrub {
+					out.Canvas.Zero()
+				}
+				_ = out.Canvas.Close()
+				out.Canvas = upright.Clone()
+				deskewed = out.Canvas
+			} else {
+				out.Geometry = savedGeo
+			}
 		}
 		if len(out.Address.Lines) == 0 {
 			// Paper-texture gate: the registration page is mostly bare paper, so the metric
