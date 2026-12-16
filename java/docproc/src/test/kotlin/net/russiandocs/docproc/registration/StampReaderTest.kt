@@ -31,6 +31,22 @@ class StampReaderTest {
     }
 
     @Test
+    fun stampAlignmentFallbackHandlesNoRulingLinesWithoutChannelCrash() {
+        NativeLibraries.load()
+        val mat = org.opencv.core.Mat.zeros(120, 200, org.opencv.core.CvType.CV_8UC3)
+        mat.setTo(org.opencv.core.Scalar(240.0, 240.0, 240.0))
+        org.opencv.imgproc.Imgproc.putText(
+            mat, "TEST 123", org.opencv.core.Point(20.0, 70.0),
+            org.opencv.imgproc.Imgproc.FONT_HERSHEY_SIMPLEX, 1.0,
+            org.opencv.core.Scalar(20.0, 20.0, 20.0), 2,
+        )
+        net.russiandocs.docproc.imaging.Image.wrap(mat).use { bgr ->
+            val angle = StampAlignment.estimateStampAngle(bgr)
+            assertTrue(angle in -10.0..10.0)
+        }
+    }
+
+    @Test
     fun endToEndSyntheticRegistrationPageIfModelsPresent() {
         val modelsRoot = File("../../../RussianDocs").canonicalFile
         val sample = File("../reference/conformance/material/INTPASSPORTADDR_ALL/synth_01_INTPASSPORTADDR_ALL.jpg").canonicalFile

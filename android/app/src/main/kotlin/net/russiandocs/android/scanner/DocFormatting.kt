@@ -211,7 +211,7 @@ object DocFormatting {
         return chips
     }
 
-    fun verdictSummary(verdict: FieldVerdict?): Pair<String, String?>? {
+    fun verdictSummary(verdict: FieldVerdict?, fieldKey: String = ""): Pair<String, String?>? {
         if (verdict == null) return null
         return when (verdict.status) {
             FieldChecks.VERIFIED -> "Проверено" to null
@@ -219,8 +219,11 @@ object DocFormatting {
                 val failed = verdict.checks.firstOrNull { it.result != "ok" }
                 val hint = when {
                     failed == null -> "Проверьте значение"
+                    failed.id == "MRZ-1" -> "Ошибка контрольной цифры MRZ"
+                    failed.id == "MRZ-9" -> "Нарушен формат или длина строки MRZ"
                     failed.id.startsWith("MRZ") ->
-                        failed.reference?.let { "Не совпало с MRZ ($it)" } ?: "Не совпало с MRZ"
+                        if (fieldKey == "MRZ") "Проверьте чтение строки MRZ"
+                        else failed.reference?.let { "Не совпало с MRZ ($it)" } ?: "Не совпало с MRZ"
                     failed.id.startsWith("SNILS") -> "Ошибка контрольного числа"
                     failed.id.startsWith("DATE") -> "Проверьте формат или порядок дат"
                     else -> "Проверьте формат (${failed.id})"

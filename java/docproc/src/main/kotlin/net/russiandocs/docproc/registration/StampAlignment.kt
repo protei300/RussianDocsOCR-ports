@@ -135,7 +135,14 @@ public object StampAlignment {
                 scale = 0.8,
                 coarseSteps = 25,
             )
-            val angle = Image.wrap(gray.clone()).use { gImg -> deskewer.findAngle(gImg) }
+            // DocDeskewer.findAngle calls Io.toGray (COLOR_RGB2GRAY), which requires a 3-channel Mat.
+            val angle = if (image.channels >= 3) {
+                deskewer.findAngle(image)
+            } else {
+                val rgb = Mat()
+                Imgproc.cvtColor(gray, rgb, Imgproc.COLOR_GRAY2RGB)
+                Image.wrap(rgb).use { rgbImg -> deskewer.findAngle(rgbImg) }
+            }
             return if (abs(angle) >= 0.5) angle else 0.0
         } finally {
             ownedGray?.release()

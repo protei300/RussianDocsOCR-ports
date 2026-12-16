@@ -6,6 +6,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -630,7 +631,7 @@ fun ResultScreen(
                 val value = data.fields[key].orEmpty()
                 val label = DocFormatting.fieldLabel(key, data.docType)
                 val verdict = data.fieldChecks[key]
-                val verdictInfo = DocFormatting.verdictSummary(verdict)
+                val verdictInfo = DocFormatting.verdictSummary(verdict, key)
                 val normalized = data.normalizedDates[key]?.takeIf { it != value }
 
                 FieldRowCard(
@@ -641,6 +642,7 @@ fun ResultScreen(
                     verdictBadge = verdictInfo?.first,
                     verdictHint = verdictInfo?.second,
                     isMonospace = key == "MRZ" || key == "VIN" || key == "Licence_number" || key == "Issue_organisation_code",
+                    isMrzBlock = key == "MRZ",
                     dark = dark,
                     onCopy = { onCopyText(label, value) },
                     onEdit = { onEditField(key, value) },
@@ -731,6 +733,7 @@ fun ResultScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FieldRowCard(
     label: String,
@@ -740,6 +743,7 @@ private fun FieldRowCard(
     verdictBadge: String?,
     verdictHint: String?,
     isMonospace: Boolean,
+    isMrzBlock: Boolean = false,
     dark: Boolean,
     onCopy: () -> Unit,
     onEdit: () -> Unit,
@@ -759,45 +763,68 @@ private fun FieldRowCard(
             .fillMaxWidth()
             .clickable(onClick = onCopy),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
+        if (isMrzBlock) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, top = 10.dp, bottom = 12.dp, end = 6.dp),
+            ) {
                 Row(
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (verdictBadge != null) {
-                        val isOk = verdictStatus == FieldChecks.VERIFIED
-                        StatusPill(text = verdictBadge, ok = isOk, dark = dark)
+                    FlowRow(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (verdictBadge != null) {
+                            StatusPill(text = verdictBadge, ok = verdictStatus == FieldChecks.VERIFIED, dark = dark)
+                        }
+                    }
+                    IconButton(onClick = onEdit) {
+                        Icon(
+                            imageVector = Icons.Rounded.Edit,
+                            contentDescription = "Исправить",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(onClick = onCopy) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "Копировать",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = value.ifBlank { "—" },
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.Default,
-                    color = MaterialTheme.colorScheme.onSurface,
-                )
-                if (normalizedHint != null) {
-                    Spacer(Modifier.height(2.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(end = 8.dp),
+                ) {
                     Text(
-                        text = "Дата: $normalizedHint",
+                        text = value.ifBlank { "—" },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        softWrap = false,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
                 }
                 if (verdictHint != null) {
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(4.dp))
                     Text(
                         text = verdictHint,
                         style = MaterialTheme.typography.bodySmall,
@@ -805,22 +832,70 @@ private fun FieldRowCard(
                     )
                 }
             }
+        } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (verdictBadge != null) {
+                            val isOk = verdictStatus == FieldChecks.VERIFIED
+                            StatusPill(text = verdictBadge, ok = isOk, dark = dark)
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = value.ifBlank { "—" },
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = if (isMonospace) FontFamily.Monospace else FontFamily.Default,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (normalizedHint != null) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = "Дата: $normalizedHint",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (verdictHint != null) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = verdictHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (dark) ScannerColors.WarningAmberDark else ScannerColors.WarningAmber,
+                        )
+                    }
+                }
 
-            IconButton(onClick = onEdit) {
-                Icon(
-                    imageVector = Icons.Rounded.Edit,
-                    contentDescription = "Исправить",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
-            IconButton(onClick = onCopy) {
-                Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
-                    contentDescription = "Копировать",
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
+                IconButton(onClick = onEdit) {
+                    Icon(
+                        imageVector = Icons.Rounded.Edit,
+                        contentDescription = "Исправить",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                IconButton(onClick = onCopy) {
+                    Icon(
+                        imageVector = Icons.Rounded.ContentCopy,
+                        contentDescription = "Копировать",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
         }
     }
