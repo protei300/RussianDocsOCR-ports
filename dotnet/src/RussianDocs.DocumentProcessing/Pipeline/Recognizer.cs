@@ -785,6 +785,7 @@ public sealed class Recognizer : IDisposable
             {
                 bordersMap = new ChainMap([bordersMap]).Then(deskewMap);
             }
+            ChainMap preBordersMap = canvasMap;
             canvasMap = canvasMap.Then(bordersMap);
             results.Geometry = canvasMap;
 
@@ -829,6 +830,34 @@ public sealed class Recognizer : IDisposable
                     AddressRead address = timings.Time(Timings.AddressLines, () => AddressReader.Read(
                         deskewed, _addressLines, _addressTextKind, _words, _cyrillic, _latin,
                         points => results.ToInput(points)));
+                    if (address.Lines.Count == 0
+                        && (long)deskewed.Width * deskewed.Height * 4 < (long)upright.Width * upright.Height * 3)
+                    {
+                        // Borders can drop the stamped page of a bright flat two-page registration spread
+                        // (keeping the empty opposite page and rejecting the stamp box by area ratio).
+                        // Retry address lines on the pre-borders upright image before the paper-texture
+                        // NONE gate; blank paper still yields zero lines.
+                        IMap? savedGeometry = results.Geometry;
+                        results.Geometry = preBordersMap;
+                        AddressRead retry = timings.Time(Timings.AddressLines, () => AddressReader.Read(
+                            upright, _addressLines, _addressTextKind, _words, _cyrillic, _latin,
+                            points => results.ToInput(points)));
+                        if (retry.Lines.Count > 0)
+                        {
+                            address = retry;
+                            if (results.WipeOnDispose)
+                            {
+                                deskewed.Zero();
+                            }
+                            deskewed.Dispose();
+                            deskewed = upright.Clone();
+                            results.Canvas = deskewed;
+                        }
+                        else
+                        {
+                            results.Geometry = savedGeometry;
+                        }
+                    }
                     results.Address = address;
                     results.AddressLineQuads = address.LineQuads;
                     if (address.Lines.Count == 0)
