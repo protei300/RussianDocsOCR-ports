@@ -41,11 +41,23 @@ val baseModelSubdirs = listOf(
     "Words",
 )
 
+val requireModels: Boolean =
+    (findProperty("rdocsRequireModels") as String?)?.toBooleanStrictOrNull() ?: false
+
 val syncModelsAssets by tasks.registering(Sync::class) {
     into(generatedAssetsDir)
     val modelsDir = File(modelsRootDir, "document_processing/models")
     val configDir = File(referenceRootDir, "document_processing/config")
     val templatesDir = File(referenceRootDir, "document_processing/pipeline_modules/page_registration/templates")
+
+    doFirst {
+        if (requireModels) {
+            val missing = baseModelSubdirs.filterNot { File(modelsDir, "$it/ONNX/model.onnx").isFile }
+            require(missing.isEmpty()) {
+                "Missing required ONNX model weights under $modelsDir: ${missing.joinToString(", ")}"
+            }
+        }
+    }
 
     from(configDir) {
         include("models_path.yaml", "ocr_alphabets.json")
@@ -127,6 +139,21 @@ val syncConformanceTestAssets by tasks.registering(Sync::class) {
 
 // Release builds package only arm64-v8a; debug/test builds also include x86_64 for local Android 15 emulator.
 val abiMode = (findProperty("rdocsAbis") as String?) ?: "both"
+val appVersionCode = (findProperty("rdocsVersionCode") as String?)?.toIntOrNull() ?: 1
+val appVersionName = (findProperty("rdocsVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+
+val releaseStoreFilePath = (findProperty("rdocsSigningStoreFile") as String?)
+    ?: System.getenv("RDOCS_SIGNING_STORE_FILE")
+val releaseStorePassword = (findProperty("rdocsSigningStorePassword") as String?)
+    ?: System.getenv("RDOCS_SIGNING_STORE_PASSWORD")
+val releaseKeyAlias = (findProperty("rdocsSigningKeyAlias") as String?)
+    ?: System.getenv("RDOCS_SIGNING_KEY_ALIAS")
+val releaseKeyPassword = (findProperty("rdocsSigningKeyPassword") as String?)
+    ?: System.getenv("RDOCS_SIGNING_KEY_PASSWORD")
+val hasReleaseSigning = !releaseStoreFilePath.isNullOrBlank() &&
+    !releaseStorePassword.isNullOrBlank() &&
+    !releaseKeyAlias.isNullOrBlank() &&
+    !releaseKeyPassword.isNullOrBlank()
 
 android {
     namespace = "net.russiandocs.android.scanner"
@@ -136,9 +163,23 @@ android {
         applicationId = "net.russiandocs.android.scanner"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-spike"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    if (hasReleaseSigning) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseStoreFilePath!!)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
+            }
+        }
     }
 
     buildTypes {
@@ -158,6 +199,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             // Keep release APK arm64-only
             ndk {
                 abiFilters += listOf("arm64-v8a")

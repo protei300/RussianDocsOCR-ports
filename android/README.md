@@ -31,8 +31,19 @@ cd android
 # arm64-v8a-only debug APK (fast install for physical phones, includes demo samples):
 ./gradlew :app:assembleDebug -PrdocsAbis=arm64
 
-# Minified arm64-v8a release APK (unsigned):
+# Minified arm64-v8a release APK (unsigned by default):
 ./gradlew :app:assembleRelease
+
+# Signed arm64-v8a release APK with mandatory bundled models:
+./gradlew :app:assembleRelease \
+  -PrdocsAbis=arm64 \
+  -PrdocsRequireModels=true \
+  -PrdocsVersionName=0.1.0 \
+  -PrdocsVersionCode=1 \
+  -PrdocsSigningStoreFile=/path/to/release.p12 \
+  -PrdocsSigningStorePassword=... \
+  -PrdocsSigningKeyAlias=... \
+  -PrdocsSigningKeyPassword=...
 
 # Android library AAR (:engine):
 ./gradlew :engine:assembleRelease
@@ -40,6 +51,10 @@ cd android
 # Instrumented benchmark & conformance suite (requires emulator or phone via adb):
 ./gradlew :app:assembleDebug :app:assembleAndroidTest
 ```
+
+## Releases
+
+Signed `arm64-v8a` APKs with pinned ONNX weights and `SHA256SUMS.txt` are built and published by [`.github/workflows/android-release.yml`](../.github/workflows/android-release.yml) on tags `android-v*` (or manual `workflow_dispatch`). Signing credentials live only in GitHub Actions secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) or local env vars (`RDOCS_SIGNING_*`) outside the repository.
 
 ## Benchmarks
 

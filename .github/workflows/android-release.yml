@@ -1,0 +1,256 @@
+# Build, verify and publish a signed offline arm64-v8a Android APK with pinned ONNX weights.
+#
+# Triggers:
+#   - Push a tag matching android-v* (e.g. android-v0.1.0)
+#   - Manual workflow_dispatch (can dry-run with publish_release=false or cut a release)
+#
+# Required repository secrets:
+#   - ANDROID_KEYSTORE_BASE64
+#   - ANDROID_KEYSTORE_PASSWORD
+#   - ANDROID_KEY_ALIAS
+#   - ANDROID_KEY_PASSWORD
+name: android-release
+
+on:
+  push:
+    tags:
+      - 'android-v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag (e.g. android-v0.1.0)
+        required: true
+        default: android-v0.1.0
+        type: string
+      version_code:
+        description: Android versionCode (positive integer)
+        required: true
+        default: '1'
+        type: string
+      publish_release:
+        description: Create/update GitHub Release with signed APK and SHA256SUMS.txt
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release-apk:
+    name: Build, verify & publish signed arm64-v8a APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION_CODE="1"
+            PUBLISH="true"
+          else
+            TAG="${{ inputs.tag }}"
+            VERSION_CODE="${{ inputs.version_code }}"
+            PUBLISH="${{ inputs.publish_release }}"
+          fi
+
+          VERSION_NAME="${TAG#android-v}"
+          VERSION_NAME="${VERSION_NAME#v}"
+          if [ -z "$VERSION_NAME" ]; then
+            echo "FAIL: could not derive VERSION_NAME from TAG=$TAG"
+            exit 1
+          fi
+          if ! [[ "$VERSION_CODE" =~ ^[1-9][0-9]*$ ]]; then
+            echo "FAIL: version_code must be a positive integer, got '$VERSION_CODE'"
+            exit 1
+          fi
+
+          MODELS_VERSION=$(python3 -c 'import json; print(json.load(open("reference/document_processing/models.lock.json"))["models_version"])')
+          REF_SHA=$(git -C reference rev-parse --short HEAD)
+
+          {
+            echo "tag=$TAG"
+            echo "version_name=$VERSION_NAME"
+            echo "version_code=$VERSION_CODE"
+            echo "publish=$PUBLISH"
+            echo "models_version=$MODELS_VERSION"
+            echo "ref_sha=$REF_SHA"
+            echo "apk_name=RussianDocsScanner-${VERSION_NAME}-arm64-v8a.apk"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG version=$VERSION_NAME ($VERSION_CODE) models=models-$MODELS_VERSION ref=$REF_SHA publish=$PUBLISH"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: reference/document_processing/models
+          key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
+
+      - name: Fetch pinned model weights
+        working-directory: reference
+        run: python scripts/fetch_models.py --jobs 8
+
+      - name: Decode release keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "FAIL: ANDROID_KEYSTORE_BASE64 secret is not configured"
+            exit 1
+          fi
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-keystore.p12"
+          chmod 600 "$RUNNER_TEMP/release-keystore.p12"
+
+      - name: Build signed arm64-v8a release APK and :engine AAR
+        working-directory: android
+        env:
+          RDOCS_MODELS_ROOT: ${{ github.workspace }}/reference
+          RDOCS_SIGNING_STORE_FILE: ${{ runner.temp }}/release-keystore.p12
+          RDOCS_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          RDOCS_SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          RDOCS_SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew --no-daemon \
+            :engine:assembleRelease \
+            :app:assembleRelease \
+            -PrdocsAbis=arm64 \
+            -PrdocsRequireModels=true \
+            -PrdocsVersionName=${{ steps.meta.outputs.version_name }} \
+            -PrdocsVersionCode=${{ steps.meta.outputs.version_code }}
+
+      - name: Scrub temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-keystore.p12"
+
+      - name: Verify APK signature, zero-INTERNET, 16 KB alignment and bundled models
+        id: verify
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+
+          echo "=== Permissions ==="
+          PERMS=$("$BUILD_TOOLS/aapt2" dump permissions "$APK")
+          echo "$PERMS"
+          if echo "$PERMS" | grep -q 'android.permission.INTERNET'; then
+            echo "FAIL: release APK must NOT request android.permission.INTERNET"
+            exit 1
+          fi
+
+          echo "=== 16 KB zipalign ==="
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+
+          echo "=== APK signature ==="
+          SIG_OUT=$("$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK")
+          echo "$SIG_OUT"
+          CERT_SHA256=$(echo "$SIG_OUT" | grep -m1 'certificate SHA-256 digest:' | awk '{print $NF}')
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+
+          echo "=== Bundled weights & arm64-only native libs ==="
+          python3 - "$APK" <<'PY'
+          import sys, zipfile
+          apk = sys.argv[1]
+          expected_models = [
+              "Blur", "Borders", "DocDetect", "DocTypeAngles", "Glare", "LCDSpoofing",
+              "OCR/cyrillic_accurate", "OCR/latin_accurate", "OCR/stamp_v4",
+              "PrintSpoofing", "RegistrationStamps", "StampFields", "TextFields", "Words",
+          ]
+          with zipfile.ZipFile(apk) as zf:
+              infos = {i.filename: i for i in zf.infolist()}
+              for m in expected_models:
+                  p = f"assets/rdocs/document_processing/models/{m}/ONNX/model.onnx"
+                  assert p in infos, f"Missing model in APK: {p}"
+                  assert infos[p].compress_type == 0, f"Model must be STORED (uncompressed for mmap): {p}"
+                  assert infos[p].file_size > 100000, f"Suspiciously small model: {p} ({infos[p].file_size})"
+              assert "lib/arm64-v8a/libonnxruntime.so" in infos, "Missing arm64-v8a libonnxruntime.so"
+              assert "lib/arm64-v8a/libopencv_java4.so" in infos, "Missing arm64-v8a libopencv_java4.so"
+              x86 = [n for n in infos if n.startswith("lib/x86_64/")]
+              assert not x86, f"Release APK must be arm64-only, found x86_64 libs: {x86}"
+              total_mb = sum(i.compress_size for i in infos.values()) / (1024 * 1024)
+              print(f"PASS: 14/14 STORED .onnx models + arm64-v8a libs verified (zip payload ~{total_mb:.1f} MB)")
+          PY
+
+      - name: Prepare release artifacts and checksums
+        id: artifacts
+        run: |
+          OUT="$RUNNER_TEMP/release-artifacts"
+          mkdir -p "$OUT"
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          cp android/app/build/outputs/apk/release/app-release.apk "$OUT/$APK_NAME"
+          (cd "$OUT" && sha256sum "$APK_NAME" > SHA256SUMS.txt)
+          cat "$OUT/SHA256SUMS.txt"
+          APK_SIZE_MB=$(python3 -c "import os; print(f'{os.path.getsize(\"$OUT/$APK_NAME\")/(1024*1024):.1f}')")
+          echo "apk_size_mb=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-scanner-${{ steps.meta.outputs.version_name }}-arm64-v8a
+          path: ${{ runner.temp }}/release-artifacts/*
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: ${{ steps.meta.outputs.publish == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VER="${{ steps.meta.outputs.version_name }}"
+          MODELS="${{ steps.meta.outputs.models_version }}"
+          REF_SHA="${{ steps.meta.outputs.ref_sha }}"
+          APK_NAME="${{ steps.meta.outputs.apk_name }}"
+          APK_SIZE_MB="${{ steps.artifacts.outputs.apk_size_mb }}"
+          CERT_SHA256="${{ steps.verify.outputs.cert_sha256 }}"
+          OUT="$RUNNER_TEMP/release-artifacts"
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Подписанная автономная сборка **RussianDocs Android Scanner** (\`arm64-v8a\`, Android 10–17 / API 29+) со встроенным комплектом весов [models-${MODELS}](https://github.com/protei300/RussianDocsOCR/releases/tag/models-${MODELS}).
+
+          ### Артефакты
+          - **\`${APK_NAME}\`** (~${APK_SIZE_MB} MB) — готовый к установке подписанный APK с 14 ONNX-моделями (включая \`StampOCR v4\`, \`StampFields\`, \`RegistrationStamps\`).
+          - **\`SHA256SUMS.txt\`** — контрольная сумма SHA-256.
+
+          ### Возможности
+          - 100% локальное распознавание на устройстве (ONNX Runtime 1.21.1 + OpenCV 4.13.0, zero-copy \`mmap\` прямо из APK).
+          - 16 типов документов РФ: паспорт РФ (разворот и страница регистрации со штампами, включая рукописные), загранпаспорт (старого и биометрического образца), ВУ (лицевая и оборотная), СТС (лицевая и оборотная), СНИЛС, свидетельство о рождении.
+          - Автоматический выбор режима памяти под ОЗУ устройства (\`STAGED\` / \`LAZY_PINNED\`, XNNPACK для детекторов, отключённые BFC-арены).
+
+          ### Гарантии приватности и проверки сборки
+          - **Нет разрешения \`android.permission.INTERNET\`** (проверено в CI через \`aapt2 dump permissions\`).
+          - **16 KB page alignment** для Android 15–17+ (проверено \`zipalign -c -P 16 4\`).
+          - \`FLAG_SECURE\` в release-сборке, затирание промежуточных изображений в памяти (\`wipeImages = true\`), пометка \`EXTRA_IS_SENSITIVE\` для буфера обмена (Android 13+).
+          - Эталонный сабмодуль \`reference/\`: \`${REF_SHA}\`.
+          - SHA-256 отпечаток сертификата подписи APK: \`${CERT_SHA256}\`.
+          - Подробные замеры скорости и памяти: [android/BENCHMARK.md](https://github.com/protei300/RussianDocsOCR-ports/blob/main/android/BENCHMARK.md).
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "Android Scanner v${VER}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+            gh release upload "$TAG" \
+              "$OUT/$APK_NAME" \
+              "$OUT/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "$OUT/$APK_NAME" \
+              "$OUT/SHA256SUMS.txt" \
+              --target "${{ github.sha }}" \
+              --title "Android Scanner v${VER}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
