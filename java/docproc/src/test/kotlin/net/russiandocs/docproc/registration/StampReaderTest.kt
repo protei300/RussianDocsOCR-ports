@@ -48,29 +48,35 @@ class StampReaderTest {
 
     @Test
     fun endToEndSyntheticRegistrationPageIfModelsPresent() {
-        val modelsRoot = File("../../../RussianDocs").canonicalFile
-        val sample = File("../reference/conformance/material/INTPASSPORTADDR_ALL/synth_01_INTPASSPORTADDR_ALL.jpg").canonicalFile
-        if (!RegistrationPageReader.isAvailable(modelsRoot.path) || !sample.isFile) {
+        val candidates = listOfNotNull(
+            System.getenv("RDOCS_MODELS_ROOT")?.let { File(it) },
+            File("../reference"),
+            File("../../../RussianDocs"),
+        ).map { it.canonicalFile }
+        val modelsRoot = candidates.firstOrNull { RegistrationPageReader.isAvailable(it.path) }
+        val sample = candidates
+            .map { File(it, "conformance/material/INTPASSPORTADDR_ALL/synth_01_INTPASSPORTADDR_ALL.jpg") }
+            .firstOrNull { it.isFile }
+        if (modelsRoot == null || sample == null) {
             println("Skipping end-to-end stamp test (models or sample not present locally)")
             return
         }
 
         NativeLibraries.load()
-        val prev = System.getProperty("russiandocs.models.root")
-        try {
-            // Point ModelPaths at sibling RussianDocs if env not already set
-            RegistrationPageReader(modelsRoot = modelsRoot.path, device = Device.CPU, threads = 2, staged = false).use { reader ->
-                Io.loadRgb(sample.path).use { img ->
-                    val pageReading = reader.readCanvas(img)
-                    println("KOTLIN STAMPS FOUND: ${pageReading.stamps.size} (orderBy=${pageReading.orderBy})")
-                    for (st in pageReading.stamps) {
-                        println("  STAMP #${st.index} kind=${st.kind} conf=${st.confidence} current=${st.current} cancels=${st.cancels} date=${st.canonicalDate} fields=${st.fields}")
-                    }
-                    assertTrue(pageReading.stamps.isNotEmpty(), "Expected at least one registration stamp on synthetic page")
-                }
+        RegistrationPageReader(modelsRoot = modelsRoot.path, device = Device.CPU, threads = 1, staged = false).use { reader ->
+            Io.loadRgb(sample.path).use { img ->
+                val pageReading = reader.readCanvas(img)
+                assertEquals("date", pageReading.orderBy)
+                assertEquals(1, pageReading.stamps.size)
+                val st = pageReading.stamps[0]
+                assertEquals("registered", st.kind)
+                assertTrue(st.current)
+                assertEquals("21.10.2012", st.canonicalDate)
+                assertEquals("21 ОКТЯБРЯ 2012", st.fields["date"])
+                assertEquals("ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76", st.fields["addr_line"])
+                assertEquals("786-093", st.fields["code"])
+                assertEquals("ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ", st.fields["issuer_line"])
             }
-        } finally {
-            if (prev != null) System.setProperty("russiandocs.models.root", prev)
         }
     }
 }
