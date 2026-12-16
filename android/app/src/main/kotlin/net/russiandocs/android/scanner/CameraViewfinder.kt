@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.graphics.YuvImage
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -14,6 +15,7 @@ import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,20 +47,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 class CameraCaptureController {
     internal var captureAction: (() -> Unit)? = null
@@ -84,6 +87,14 @@ fun DocumentCameraCard(
     var hasFlash by remember { mutableStateOf(false) }
     var cameraError by remember { mutableStateOf<String?>(null) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+
+    LaunchedEffect(focusTapOffset) {
+        if (focusTapOffset != null) {
+            delay(900)
+            focusTapOffset = null
+        }
+    }
 
     val executor = remember { Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) {
@@ -168,12 +179,27 @@ fun DocumentCameraCard(
 
             AndroidView(
                 factory = { previewView },
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(cameraRef) {
+                        detectTapGestures { offset ->
+                            val cam = cameraRef ?: return@detectTapGestures
+                            val point = previewView.meteringPointFactory.createPoint(offset.x, offset.y)
+                            val action = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+                                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                                .build()
+                            cam.cameraControl.startFocusAndMetering(action)
+                            focusTapOffset = offset
+                        }
+                    },
             )
         }
 
-        // Document framing overlay (crisp rounded corner guides)
-        DocumentGuideOverlay(modifier = Modifier.fillMaxSize())
+        // Open, orientation-agnostic safe-margin corner brackets + tap-to-focus ring
+        FreeFrameOverlay(
+            focusPoint = focusTapOffset,
+            modifier = Modifier.fillMaxSize(),
+        )
 
         if (!hasCameraPermission || cameraError != null) {
             Column(
@@ -209,7 +235,7 @@ fun DocumentCameraCard(
                     text = if (cameraError != null) {
                         "Можно выбрать фото из галереи или открыть встроенный демо-документ"
                     } else {
-                        "Паспорт, СТС, права, СНИЛС или свидетельство — распознаётся полностью офлайн"
+                        "Паспорт, СТС, права, СНИЛС или свидетельство — любой поворот, 100% офлайн"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = Color.White.copy(alpha = 0.72f),
@@ -225,14 +251,14 @@ fun DocumentCameraCard(
         } else {
             // Top hint pill & flash toggle
             Surface(
-                color = Color.Black.copy(alpha = 0.45f),
+                color = Color.Black.copy(alpha = 0.48f),
                 shape = RoundedCornerShape(50),
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(14.dp),
             ) {
                 Text(
-                    text = if (isCapturing) "Снимаю..." else "Поместите документ в рамку",
+                    text = if (isCapturing) "Снимаю..." else "Документ целиком · любой поворот",
                     style = MaterialTheme.typography.labelMedium,
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -248,7 +274,7 @@ fun DocumentCameraCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp)
-                        .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                        .background(Color.Black.copy(alpha = 0.48f), CircleShape),
                 ) {
                     Icon(
                         imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
@@ -289,30 +315,26 @@ fun DocumentCameraCard(
     }
 }
 
+/**
+ * Wide, orientation-agnostic corner guides near the edges of the viewfinder so both
+ * vertical documents (passport spreads, STS, birth certificates) and horizontal cards (DL, SNILS)
+ * fit naturally without implying a fixed aspect ratio.
+ */
 @Composable
-private fun DocumentGuideOverlay(modifier: Modifier = Modifier) {
+private fun FreeFrameOverlay(
+    focusPoint: Offset?,
+    modifier: Modifier = Modifier,
+) {
     Canvas(modifier = modifier) {
-        val marginX = size.width * 0.08f
-        val rectW = size.width - marginX * 2f
-        val rectH = minOf(size.height * 0.64f, rectW * 0.72f)
+        val marginX = size.width * 0.06f
+        val top = 160f.coerceAtMost(size.height * 0.14f)
+        val bottom = (size.height - 235f).coerceAtLeast(size.height * 0.78f)
         val left = marginX
-        val top = (size.height - rectH) / 2f
-        val right = left + rectW
-        val bottom = top + rectH
+        val right = size.width - marginX
 
-        // Subtle outer border
-        drawRoundRect(
-            color = Color.White.copy(alpha = 0.25f),
-            topLeft = Offset(left, top),
-            size = Size(rectW, rectH),
-            cornerRadius = CornerRadius(24f, 24f),
-            style = Stroke(width = 2f),
-        )
-
-        // Crisp L-shaped corner brackets
-        val cornerLen = 42f
-        val stroke = 7f
-        val bracketColor = Color(0xFF7CC4FA)
+        val cornerLen = 40f
+        val stroke = 5.5f
+        val bracketColor = Color.White.copy(alpha = 0.72f)
 
         // Top-left
         drawLine(bracketColor, Offset(left, top + cornerLen), Offset(left, top), stroke, StrokeCap.Round)
@@ -326,6 +348,16 @@ private fun DocumentGuideOverlay(modifier: Modifier = Modifier) {
         // Bottom-right
         drawLine(bracketColor, Offset(right - cornerLen, bottom), Offset(right, bottom), stroke, StrokeCap.Round)
         drawLine(bracketColor, Offset(right, bottom), Offset(right, bottom - cornerLen), stroke, StrokeCap.Round)
+
+        // Tap-to-focus visual ring
+        if (focusPoint != null) {
+            drawCircle(
+                color = Color(0xFF7CC4FA),
+                radius = 52f,
+                center = focusPoint,
+                style = Stroke(width = 4f),
+            )
+        }
     }
 }
 
