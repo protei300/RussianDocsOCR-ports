@@ -69,7 +69,7 @@ func (d *DocDeskewer) Deskew(img imaging.Image) (imaging.Image, float64, error) 
 // - the rotation matrix as a geometry.Homography, so a box found on the returned image maps back
 // onto img. The geometry is nil when the image is returned unchanged (the stage adds no map).
 func (d *DocDeskewer) DeskewWithGeometry(img imaging.Image) (imaging.Image, float64, geometry.Geometry, error) {
-	angle, err := d.findAngle(img)
+	angle, err := d.FindAngle(img)
 	if err != nil {
 		return imaging.Image{}, 0, nil, err
 	}
@@ -93,7 +93,7 @@ func (d *DocDeskewer) DeskewWithGeometry(img imaging.Image) (imaging.Image, floa
 		angle, geometry.NewAffine(M), nil
 }
 
-// findAngle scores candidate angles by the variance of the horizontal projection
+// FindAngle scores candidate angles by the variance of the horizontal projection
 // profile, coarse then fine.
 //
 // Three things are load-bearing:
@@ -109,7 +109,7 @@ func (d *DocDeskewer) DeskewWithGeometry(img imaging.Image) (imaging.Image, floa
 //     rotation.
 //   - **A fractional rotation centre**, which gocv's own GetRotationMatrix2D cannot
 //     express — hence imaging.RotationMatrix2D (DEVIATIONS D-08).
-func (d *DocDeskewer) findAngle(img imaging.Image) (float64, error) {
+func (d *DocDeskewer) FindAngle(img imaging.Image) (float64, error) {
 	gray := imaging.ToGray(img)
 	defer gray.Close()
 

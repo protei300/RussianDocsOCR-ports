@@ -92,7 +92,7 @@ public sealed class DocDeskewer
         return (Image.Wrap(dst), angle, new HomographyMap(matrix));
     }
 
-    private double FindAngle(Image image)
+    public double FindAngle(Image image)
     {
         using Image gray = Io.ToGray(image);
 
