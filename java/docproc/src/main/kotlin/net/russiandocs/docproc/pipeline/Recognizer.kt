@@ -101,6 +101,16 @@ public enum class OcrTier(public val wire: String) {
     }
 }
 
+/** Controls how ONNX sessions are loaded and retained across pipeline runs. */
+public enum class SessionPolicy {
+    /** Load all available base sessions up front on Recognizer construction (default for desktop/server). */
+    EAGER_BASE,
+    /** Create each session on first use and keep it pinned in memory. */
+    LAZY_PINNED,
+    /** Create each stage's sessions on demand and close them immediately after the stage finishes. */
+    STAGED,
+}
+
 /** Per-run knobs. A type rather than a parameter list, so the call sites match across ports. */
 public data class RunOptions(
     val docconf: Double = 0.5,
@@ -355,81 +365,196 @@ public class Recognizer(
     private val device: Device = Device.CPU,
     private val intraOpThreads: Int = 1,
     private val ocrTier: OcrTier = OcrTier.ACCURATE,
-    /**
-     * `Pipeline(detect_documents=True)`, the reference's default since decision №142: find the documents in
-     * the frame first and read the crop of the largest one, cut at full resolution. False — or a weight set
-     * without `DocDetect` — reads the whole frame, as before.
-     */
-    detectDocuments: Boolean = true,
+    private val detectDocuments: Boolean = true,
+    private val sessionPolicy: SessionPolicy = SessionPolicy.EAGER_BASE,
+    private val enablePageRegistration: Boolean = true,
+    private val sequentialQuality: Boolean = false,
 ) : AutoCloseable {
 
-    /** `Pipeline.document_detector`: null when switched off or the weight set has no `DocDetect`. */
-    private val documentDetector: DocumentDetector?
-    private val docTypeAngles: DocTypeAngles
-    private val glare: Glare
-    private val blur: Blur
-    private val printSpoofing: Spoofing
-    private val lcdSpoofing: Spoofing
-    private val docDetector: DocDetector
-    private val deskewer: DocDeskewer
-    private val textFields: TextFieldsDetector
-    private val migrationFields: TextFieldsDetector?
-    private val words: WordsDetector
+    private val root: String = ModelPaths.root()
+    private val paths: Map<String, String> = ModelPaths.load(root)
+    private val deskewer: DocDeskewer = DocDeskewer.forPipeline()
 
-    /** `Pipeline.address_lines` / `address_textkind`: the registration page (INTPASSPORTADDR). */
-    private val addressLines: AddressLinesDetector
-    private val addressTextKind: AddressTextKindClassifier
-
-    /** `Pipeline.registration_stamps`: null when the weight set has no `RegistrationStamps` (models-v10 and older). */
-    private val registrationStamps: RegistrationStamps?
-    private val cyrillic: OcrEngine
-    private val latin: OcrEngine
-
-    /**
-     * `Pipeline.page_registrar` — `PageRegistrar()` with the reference's own defaults
-     * (`page_registration=True` since 2026-09-17). Pure OpenCV (SIFT + the `templates/` PNGs), no ONNX
-     * session, so unlike the fields above it needs no `device`/`threads`.
-     */
-    private val pageRegistrar: PageRegistrar
-
-    /**
-     * `Pipeline._card_registrars`: one template registrar per STS type, built on first use (SIFT features of
-     * the templates cost ~0.3 s a type); null for a type with no templates. Guarded, because the pool hands one
-     * instance to one thread at a time but the map outlives a run.
-     */
+    private var _documentDetector: DocumentDetector? = null
+    private var _documentDetectorChecked: Boolean = false
+    private var _docTypeAngles: DocTypeAngles? = null
+    private var _glare: Glare? = null
+    private var _blur: Blur? = null
+    private var _printSpoofing: Spoofing? = null
+    private var _lcdSpoofing: Spoofing? = null
+    private var _docDetector: DocDetector? = null
+    private var _textFields: TextFieldsDetector? = null
+    private var _migrationFields: TextFieldsDetector? = null
+    private var _words: WordsDetector? = null
+    private var _addressLines: AddressLinesDetector? = null
+    private var _addressTextKind: AddressTextKindClassifier? = null
+    private var _registrationStamps: RegistrationStamps? = null
+    private var _registrationStampsChecked: Boolean = false
+    private var _cyrillic: OcrEngine? = null
+    private var _latin: OcrEngine? = null
+    private var _pageRegistrar: PageRegistrar? = null
     private val cardRegistrars = HashMap<String, PageRegistrar?>()
 
-    init {
-        // SLOW — 215 MB of weights and one session each — so construct once and keep the instance. The
-        // reference loads them eagerly in its constructor for the same reason, and the service wraps the
-        // whole thing in a pool of exactly one.
-        val root = ModelPaths.root()
-        val paths = ModelPaths.load(root)
-        documentDetector = if (detectDocuments) DocumentDetector.openOrNull(root, paths, device, intraOpThreads) else null
-        docTypeAngles =DocTypeAngles(root, paths, device, intraOpThreads)
-        glare = Glare(root, paths, device, intraOpThreads)
-        blur = Blur(root, paths, device, intraOpThreads)
-        printSpoofing = Spoofing.print(root, paths, device, intraOpThreads)
-        lcdSpoofing = Spoofing.lcd(root, paths, device, intraOpThreads)
-        docDetector = DocDetector(root, paths, device, intraOpThreads)
-        deskewer = DocDeskewer.forPipeline()
-        textFields = TextFieldsDetector(root, paths, device, intraOpThreads)
-        migrationFields = if (docTypeAngles.migrationEnabled) {
-            val bundle = ModelPaths.resolve(root, paths, "MigrationPipeline")
-            TextFieldsDetector(root, File(bundle, "MigrationTextFields/ONNX").path, device, intraOpThreads)
-        } else null
-        words = WordsDetector(root, paths, device, intraOpThreads)
-        addressLines = AddressLinesDetector(root, paths, device, intraOpThreads)
-        addressTextKind = AddressTextKindClassifier(root, paths, device, intraOpThreads)
-        registrationStamps = RegistrationStamps.openOrNull(root, paths, device, intraOpThreads)
-        pageRegistrar = PageRegistrar()
+    private fun hasModuleFiles(module: String): Boolean {
+        val dir = runCatching { File(ModelPaths.resolve(root, paths, module), "ONNX") }.getOrNull() ?: return false
+        return File(dir, "model.json").isFile && File(dir, "model.onnx").isFile
+    }
 
-        // **OCR stays on the CPU even when the detectors are on the GPU.** Measured, not assumed:
-        // per-word dynamic widths make the CUDA provider recompile the graph on every distinct
-        // width, and the Go port measured the whole corpus 13.7x SLOWER on GPU than on CPU. The
-        // reference pins ocr_device to cpu for the same reason.
-        cyrillic = OcrEngine.cyrillic(root, paths, Device.CPU, intraOpThreads, ocrTier)
-        latin = OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier)
+    private fun docTypeAngles(): DocTypeAngles =
+        _docTypeAngles ?: DocTypeAngles(root, paths, device, intraOpThreads).also { _docTypeAngles = it }
+
+    private fun glare(): Glare = _glare ?: Glare(root, paths, device, intraOpThreads).also { _glare = it }
+    private fun blur(): Blur = _blur ?: Blur(root, paths, device, intraOpThreads).also { _blur = it }
+    private fun printSpoofing(): Spoofing =
+        _printSpoofing ?: Spoofing.print(root, paths, device, intraOpThreads).also { _printSpoofing = it }
+    private fun lcdSpoofing(): Spoofing =
+        _lcdSpoofing ?: Spoofing.lcd(root, paths, device, intraOpThreads).also { _lcdSpoofing = it }
+    private fun words(): WordsDetector =
+        _words ?: WordsDetector(root, paths, device, intraOpThreads).also { _words = it }
+    private fun cyrillic(): OcrEngine =
+        _cyrillic ?: OcrEngine.cyrillic(root, paths, Device.CPU, intraOpThreads, ocrTier).also { _cyrillic = it }
+    private fun latin(): OcrEngine =
+        _latin ?: OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier).also { _latin = it }
+    private fun pageRegistrar(): PageRegistrar =
+        _pageRegistrar ?: PageRegistrar().also { _pageRegistrar = it }
+
+    private fun addressLinesOrNull(): AddressLinesDetector? {
+        if (_addressLines != null) return _addressLines
+        if (!hasModuleFiles("AddressLinesDetector")) return null
+        return AddressLinesDetector(root, paths, device, intraOpThreads).also { _addressLines = it }
+    }
+
+    private fun addressTextKindOrNull(): AddressTextKindClassifier? {
+        if (_addressTextKind != null) return _addressTextKind
+        if (!hasModuleFiles("AddressTextKindClassifier")) return null
+        return AddressTextKindClassifier(root, paths, device, intraOpThreads).also { _addressTextKind = it }
+    }
+
+    private fun registrationStampsOrNull(): RegistrationStamps? {
+        if (!_registrationStampsChecked) {
+            _registrationStampsChecked = true
+            _registrationStamps = RegistrationStamps.openOrNull(root, paths, device, intraOpThreads)
+        }
+        return _registrationStamps
+    }
+
+    private fun migrationFieldsOrNull(): TextFieldsDetector? {
+        if (_migrationFields != null) return _migrationFields
+        if (!docTypeAngles().migrationEnabled) return null
+        val bundle = ModelPaths.resolve(root, paths, "MigrationPipeline")
+        val dir = File(bundle, "MigrationTextFields/ONNX")
+        if (!File(dir, "model.json").isFile) return null
+        return TextFieldsDetector(root, dir.path, device, intraOpThreads).also { _migrationFields = it }
+    }
+
+    private inline fun <T> withDocTypeAngles(block: (DocTypeAngles) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val m = DocTypeAngles(root, paths, device, intraOpThreads)
+            return try {
+                block(m)
+            } finally {
+                m.close()
+            }
+        }
+        return block(docTypeAngles())
+    }
+
+    private inline fun <T> withWords(block: (WordsDetector) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val m = WordsDetector(root, paths, device, intraOpThreads)
+            return try {
+                block(m)
+            } finally {
+                m.close()
+            }
+        }
+        return block(words())
+    }
+
+    private inline fun <T> withOcrEngines(block: (OcrEngine, OcrEngine) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val cyr = OcrEngine.cyrillic(root, paths, Device.CPU, intraOpThreads, ocrTier)
+            return try {
+                val lat = OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier)
+                try {
+                    block(cyr, lat)
+                } finally {
+                    lat.close()
+                }
+            } finally {
+                cyr.close()
+            }
+        }
+        return block(cyrillic(), latin())
+    }
+
+    private inline fun <T> withDocumentDetector(block: (DocumentDetector?) -> T): T {
+        if (!detectDocuments) return block(null)
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val det = DocumentDetector.openOrNull(root, paths, device, intraOpThreads)
+            return try {
+                block(det)
+            } finally {
+                det?.close()
+            }
+        }
+        if (!_documentDetectorChecked) {
+            _documentDetectorChecked = true
+            _documentDetector = DocumentDetector.openOrNull(root, paths, device, intraOpThreads)
+        }
+        return block(_documentDetector)
+    }
+
+    private inline fun <T> withDocDetector(block: (DocDetector) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val det = DocDetector(root, paths, device, intraOpThreads)
+            return try {
+                block(det)
+            } finally {
+                det.close()
+            }
+        }
+        val det = _docDetector ?: DocDetector(root, paths, device, intraOpThreads).also { _docDetector = it }
+        return block(det)
+    }
+
+    private inline fun <T> withTextFields(block: (TextFieldsDetector) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val det = TextFieldsDetector(root, paths, device, intraOpThreads)
+            return try {
+                block(det)
+            } finally {
+                det.close()
+            }
+        }
+        val det = _textFields ?: TextFieldsDetector(root, paths, device, intraOpThreads).also { _textFields = it }
+        return block(det)
+    }
+
+    init {
+        if (sessionPolicy == SessionPolicy.EAGER_BASE) {
+            if (detectDocuments) {
+                _documentDetectorChecked = true
+                _documentDetector = DocumentDetector.openOrNull(root, paths, device, intraOpThreads)
+            }
+            docTypeAngles()
+            glare()
+            blur()
+            printSpoofing()
+            lcdSpoofing()
+            _docDetector = DocDetector(root, paths, device, intraOpThreads)
+            _textFields = TextFieldsDetector(root, paths, device, intraOpThreads)
+            migrationFieldsOrNull()
+            words()
+            addressLinesOrNull()
+            addressTextKindOrNull()
+            registrationStampsOrNull()
+            if (enablePageRegistration) {
+                pageRegistrar()
+            }
+            cyrillic()
+            latin()
+        }
     }
 
     /**
@@ -558,7 +683,7 @@ public class Recognizer(
 
             // ---- stages: doctype.label, rotate ------------------------------------------------
             val started = System.nanoTime()
-            val (meta0, upright0) = docTypeAngles.predictTransform(prepared)
+            val (meta0, upright0) = withDocTypeAngles { it.predictTransform(prepared) }
             var meta = meta0
             var upright = results.own(upright0)
             results.timings[TIMING_DOCTYPE_ANGLE] = (System.nanoTime() - started) / 1e9
@@ -587,11 +712,11 @@ public class Recognizer(
             // the first answer, as in the reference.
             var noneCanvas: Image? = null
             if (meta.docType == "NONE") {
-                val first = docDetector.predictTransformFull(upright, 1)   // the type is unknown: one page
+                val first = withDocDetector { it.predictTransformFull(upright, 1) }   // the type is unknown: one page
                 noneCanvas = results.own(first.canvas)
                 first.pages.forEach { results.own(it) }
                 if (!first.segments.isNullOrEmpty()) {
-                    val (again, rotatedAgain) = docTypeAngles.predictTransform(first.canvas)
+                    val (again, rotatedAgain) = withDocTypeAngles { it.predictTransform(first.canvas) }
                     results.own(rotatedAgain)
                     meta = again
                     results.docType = again.docType
@@ -599,12 +724,7 @@ public class Recognizer(
                     results.angle = again.angle
                     results.angleConfidence = again.angleConfidence
                     if (isSpreadDocType(again.docType)) {
-                        // The crop above ran while the type was still unknown (one page), so a passport spread
-                        // lost its second page before OCR could see it. Now that the type is known, redo the
-                        // border detection on the same pre-crop frame, which allows the two-page stitch. Type and
-                        // angle stay as classified on the single page (measured reliable there); only the canvas
-                        // is rebuilt, then turned by the angle that classification asked for.
-                        val second = docDetector.predictTransformFull(upright, 2)
+                        val second = withDocDetector { it.predictTransformFull(upright, 2) }
                         // Chain order is the order the pixels went: the second border canvas of the photo, then the
                         // turn the classification of the first one asked for (`_canvas` calls of the fallback).
                         geometry = geometry.then(second.geometry)
@@ -648,7 +768,7 @@ public class Recognizer(
             val maxPages = if (isSpreadDocType(meta.docType)) 2 else 1
 
             val bordersStart = System.nanoTime()
-            val borders = docDetector.predictTransformFull(upright, maxPages)
+            val borders = withDocDetector { it.predictTransformFull(upright, maxPages) }
             val canvas = results.own(borders.canvas)
             val segments = borders.segments
             results.segments = segments
@@ -730,23 +850,36 @@ public class Recognizer(
             // whole-canvas call. The `placements.size == pages.size` check mirrors the reference's defensive
             // equal-length check, which is never false here since both come from the same call ([Geometry.
             // fixPerspective] or [registerPages]/[Geometry.stitchPages]).
-            val detector = if (meta.docType == DocTypeAngles.MIGRATION_CARD) checkNotNull(migrationFields) else textFields
-            val fields: MutableList<Field> = if (detector === textFields && registered.pages.size >= 2 &&
-                registered.placements.size == registered.pages.size) {
-                fieldsFromPages(registered.pages, registered.placements, ocrOptions.needsLicenceRotation).toMutableList()
-            } else {
-                detector.predictTransform(deskewed, ocrOptions.needsLicenceRotation).toMutableList().also {
-                    // a patch is the canvas cut at its box (`TextFieldsDetector`)
+            val isMigration = meta.docType == DocTypeAngles.MIGRATION_CARD
+            val fields: MutableList<Field> = if (isMigration) {
+                val mig = checkNotNull(migrationFieldsOrNull()) { "MigrationTextFields model pack is not installed" }
+                mig.predictTransform(deskewed, ocrOptions.needsLicenceRotation).toMutableList().also {
                     for (f in it) {
                         f.cutMap = Offset(-f.box.x1.toInt().toDouble(), -f.box.y1.toInt().toDouble())
                     }
-                    // `_read_margins`: the single-canvas path only - a field labelled tight to its letters is
-                    // READ from a taller crop; its box, and the `fields.bbox` stage, stay as detected.
                     try {
                         ReadMargins.apply(it, deskewed, ocrOptions.readMargin)
                     } catch (e: Throwable) {
                         closeAllFields(it)
                         throw e
+                    }
+                }
+            } else {
+                withTextFields { tf ->
+                    if (registered.pages.size >= 2 && registered.placements.size == registered.pages.size) {
+                        fieldsFromPages(tf, registered.pages, registered.placements, ocrOptions.needsLicenceRotation).toMutableList()
+                    } else {
+                        tf.predictTransform(deskewed, ocrOptions.needsLicenceRotation).toMutableList().also {
+                            for (f in it) {
+                                f.cutMap = Offset(-f.box.x1.toInt().toDouble(), -f.box.y1.toInt().toDouble())
+                            }
+                            try {
+                                ReadMargins.apply(it, deskewed, ocrOptions.readMargin)
+                            } catch (e: Throwable) {
+                                closeAllFields(it)
+                                throw e
+                            }
+                        }
                     }
                 }
             }
@@ -773,22 +906,20 @@ public class Recognizer(
                 // Then the stamps, and the lines tied to them. Both stages come right after `fields.bbox`, before the
                 // word split, as in `_process_document`.
                 var address: AddressReading? = null
-                if (ocrOptions.hasAddress) {
+                val addrDet = if (ocrOptions.hasAddress) addressLinesOrNull() else null
+                val addrKind = if (ocrOptions.hasAddress) addressTextKindOrNull() else null
+                if (ocrOptions.hasAddress && addrDet != null && addrKind != null) {
                     var addrCanvas = deskewed
                     val addressStart = System.nanoTime()
-                    var read = AddressPath.read(deskewed, addressLines, addressTextKind, words, cyrillic, latin) {
+                    var read = AddressPath.read(deskewed, addrDet, addrKind, words(), cyrillic(), latin()) {
                         results.toInput(it)
                     }
                     if (read.lines.isEmpty() &&
                         deskewed.width.toLong() * deskewed.height.toLong() * 4L < upright.width.toLong() * upright.height.toLong() * 3L
                     ) {
-                        // Borders can drop the stamped page of a bright flat two-page registration spread
-                        // (keeping the empty opposite page and rejecting the stamp box by area ratio).
-                        // Retry address lines on the pre-borders upright image before the paper-texture
-                        // NONE gate; blank paper still yields zero lines.
                         val savedGeometry = results.geometry
                         results.geometry = preBordersGeometry
-                        val retry = AddressPath.read(upright, addressLines, addressTextKind, words, cyrillic, latin) {
+                        val retry = AddressPath.read(upright, addrDet, addrKind, words(), cyrillic(), latin()) {
                             results.toInput(it)
                         }
                         if (retry.lines.isNotEmpty()) {
@@ -802,10 +933,6 @@ public class Recognizer(
                     results.timings[TIMING_ADDRESS_LINES] = (System.nanoTime() - addressStart) / 1e9
                     results.address = read
                     if (read.lines.isEmpty()) {
-                        // Paper-texture gate: the registration page is mostly bare paper, so the metric classifier
-                        // accepts document-free paper textures as INTPASSPORTADDR. A real page virtually always has
-                        // detectable address lines; zero lines on an accepted "address page" marks a false accept,
-                        // so reject it the same way the doctype stage does.
                         System.err.println("[!] The document on picture has unknown type")
                         results.docType = "NONE"
                         results.quality = results.quality + ("DocConf" to "0.0")
@@ -816,7 +943,7 @@ public class Recognizer(
                     results.ocr["Address_has_handwritten"] = if (read.hasHandwritten) "True" else "False"
 
                     val stampsStart = System.nanoTime()
-                    registrationStamps?.let { Stamps.read(addrCanvas, it, read) { points -> results.toInput(points) } }
+                    registrationStampsOrNull()?.let { Stamps.read(addrCanvas, it, read) { points -> results.toInput(points) } }
                     results.timings[TIMING_REGISTRATION_STAMPS] = (System.nanoTime() - stampsStart) / 1e9
                     address = read
 
@@ -837,7 +964,7 @@ public class Recognizer(
                 val (bareType, docYear) = OcrOptions.splitDocType(meta.docType)
 
                 val splitStart = System.nanoTime()
-                val split = SplitWords.run(fields, ocrOptions, words, bareType)
+                val split = withWords { w -> SplitWords.run(fields, ocrOptions, w, bareType) }
                 val fieldWords = split.fields
                 results.wordsFallback = split.fallback
                 results.wordsNoInk = split.noInk
@@ -870,38 +997,37 @@ public class Recognizer(
                     if (fieldWords.isNotEmpty()) {
                         // ---- stages: ocr.<Field>.words, join ------------------------------------
                         val ocrStart = System.nanoTime()
-                        val texts = Ocr.run(fieldWords, bareType, ocrOptions, cyrillic, latin, mrzZone, docYear)
-                        results.timings[TIMING_OCR] = (System.nanoTime() - ocrStart) / 1e9
-                        Ocr.fixFms(texts, bareType)
+                        val (texts, rereadDates) = withOcrEngines { cyr, lat ->
+                            val t = Ocr.run(fieldWords, bareType, ocrOptions, cyr, lat, mrzZone, docYear)
+                            results.timings[TIMING_OCR] = (System.nanoTime() - ocrStart) / 1e9
+                            Ocr.fixFms(t, bareType)
 
-                        // Ruler cleanup applies to the FINAL per-field values only: the reference emits
-                        // `join` from the raw dict and cleans meta_results['OCR'] afterwards
-                        // (`pipeline/reading.py::Pipeline._ocr`), so the conformance payload stays raw here too.
-                        val cleanRulers = bareType.lowercase().contains("birthcert")
+                            // Ruler cleanup applies to the FINAL per-field values only: the reference emits
+                            // `join` from the raw dict and cleans meta_results['OCR'] afterwards
+                            // (`pipeline/reading.py::Pipeline._ocr`), so the conformance payload stays raw here too.
+                            val cleanRulers = bareType.lowercase().contains("birthcert")
 
-                        val joined = LinkedHashMap<String, String>()
-                        for (text in texts) {
+                            val joined = LinkedHashMap<String, String>()
+                            for (text in t) {
+                                options.sink.emit(
+                                    "ocr.${text.label}.words",
+                                    JsonArray(text.words.map { JsonPrimitive(it) }),
+                                )
+                                joined[text.label] = text.value
+                                results.ocr[text.label] =
+                                    if (cleanRulers) Ocr.cleanRulerArtifacts(text.value) else text.value
+                            }
                             options.sink.emit(
-                                "ocr.${text.label}.words",
-                                JsonArray(text.words.map { JsonPrimitive(it) }),
+                                "join",
+                                JsonObject(joined.mapValues { JsonPrimitive(it.value) }),
                             )
-                            joined[text.label] = text.value
-                            results.ocr[text.label] =
-                                if (cleanRulers) Ocr.cleanRulerArtifacts(text.value) else text.value
+                            val rd = RereadDates.run(
+                                results.ocr, split.dateLines, ocrOptions.ruFields, cyr, lat,
+                            )
+                            t to rd
                         }
-                        options.sink.emit(
-                            "join",
-                            JsonObject(joined.mapValues { JsonPrimitive(it.value) }),
-                        )
                         results.words = texts
-
-                        // `pipeline/date_fields.py::Pipeline._reread_dates_whole`: AFTER `join` was emitted and the ruler
-                        // cleanup above — in the reference both happen inside `_ocr` — and BEFORE `_normalize_dates`, so
-                        // the canonical view below is built from the re-read value. The date crops it needs are
-                        // the detected fields' own patches, still open here: `fields` is closed by the outer
-                        // `finally`, after this method's last use of them.
-                        results.datesReadWhole = RereadDates.run(
-                            results.ocr, split.dateLines, ocrOptions.ruFields, cyrillic, latin)
+                        results.datesReadWhole = rereadDates
 
                         // `pipeline/date_fields.py::Pipeline._normalize_dates`: runs once, on the FINISHED reading, after
                         // ruler cleanup — never touching `results.ocr` itself, since that is what the
@@ -971,12 +1097,14 @@ public class Recognizer(
      * emitting, and so does this.
      */
     private fun findDocuments(frame: Image, options: RunOptions, results: Results): List<DetectedDocument> {
-        val detector = documentDetector ?: return emptyList()
         val started = System.nanoTime()
-        val found = Io.fitToLongestSide(frame, options.imgSize).use { small ->
-            val sx = frame.width.toDouble() / small.width
-            val sy = frame.height.toDouble() / small.height
-            detector.predict(small).map { it.scaled(sx, sy) }
+        val found = withDocumentDetector { detector ->
+            if (detector == null) return emptyList()
+            Io.fitToLongestSide(frame, options.imgSize).use { small ->
+                val sx = frame.width.toDouble() / small.width
+                val sy = frame.height.toDouble() / small.height
+                detector.predict(small).map { it.scaled(sx, sy) }
+            }
         }
         results.timings[TIMING_DOCUMENT_DETECTOR] = (System.nanoTime() - started) / 1e9
 
@@ -1026,14 +1154,30 @@ public class Recognizer(
     ): Map<String, String> {
         val groupStart = System.nanoTime()
 
-        val labels = Parallel.run(
+        val labels = if (sessionPolicy == SessionPolicy.STAGED) {
             listOf(
-                { glare.predict(image).first },
-                { blur.predict(image).first },
-                { printSpoofing.predict(image).first },
-                { lcdSpoofing.predict(image).first },
-            ),
-        )
+                Glare(root, paths, device, intraOpThreads).use { it.predict(image).first },
+                Blur(root, paths, device, intraOpThreads).use { it.predict(image).first },
+                Spoofing.print(root, paths, device, intraOpThreads).use { it.predict(image).first },
+                Spoofing.lcd(root, paths, device, intraOpThreads).use { it.predict(image).first },
+            )
+        } else if (sequentialQuality) {
+            listOf(
+                glare().predict(image).first,
+                blur().predict(image).first,
+                printSpoofing().predict(image).first,
+                lcdSpoofing().predict(image).first,
+            )
+        } else {
+            Parallel.run(
+                listOf(
+                    { glare().predict(image).first },
+                    { blur().predict(image).first },
+                    { printSpoofing().predict(image).first },
+                    { lcdSpoofing().predict(image).first },
+                ),
+            )
+        }
 
         // The group's own wall time counts toward the total; its members' do not, or the report would
         // claim more time than actually elapsed. The members are recorded as zero because the reference
@@ -1069,13 +1213,15 @@ public class Recognizer(
      * per-page pieces — when registration replaced the Borders-only warp for at least one page.
      */
     private fun registerPages(img: Image, docType: String, borders: BordersResult): BordersResult {
+        if (!enablePageRegistration) return borders
         val lower = docType.lowercase()
         if (lower.startsWith("sts")) return registerCard(img, docType, borders)
         if (!lower.contains("intpassport") || lower.contains("addr")) return borders
 
-        val (quads, _) = pageRegistrar.pageQuads(borders.segments, img.height to img.width)
-        val regs = pageRegistrar.register(img, quads)
-        val scale = pageRegistrar.nativeScale(regs)
+        val pr = pageRegistrar()
+        val (quads, _) = pr.pageQuads(borders.segments, img.height to img.width)
+        val regs = pr.register(img, quads)
+        val scale = pr.nativeScale(regs)
 
         // Which Borders quad (if any) agrees with each registered page, and whether to trust that quad's
         // geometry over the template's — `pipeline/pages.py::Pipeline._register_pages`.
@@ -1089,7 +1235,7 @@ public class Recognizer(
             var bestIou = 0.0
             for (qi in quads.indices) {
                 if (qi in used) continue
-                val iou = pageRegistrar.quadIou(quads[qi], r.quad!!)
+                val iou = pr.quadIou(quads[qi], r.quad!!)
                 if (iou > bestIou) {
                     bestI = qi
                     bestIou = iou
@@ -1132,22 +1278,22 @@ public class Recognizer(
                         val qi = spare.removeAt(0)
                         sources[i] = "borders-spare"
                         quadUsed[i] = qi
-                        pageRegistrar.quadMatrix(Geometry.expandQuadF32(quads[qi].toList(), Geometry.DOC_MARGIN_FRACTION).toTypedArray(), scale)
+                        pr.quadMatrix(Geometry.expandQuadF32(quads[qi].toList(), Geometry.DOC_MARGIN_FRACTION).toTypedArray(), scale)
                     }
                     quadStep[i] != null -> {
                         val qi = quadStep[i]!!
                         sources[i] = "borders"
                         quadUsed[i] = qi
-                        pageRegistrar.quadMatrix(Geometry.expandQuadF32(quads[qi].toList(), Geometry.DOC_MARGIN_FRACTION).toTypedArray(), scale)
+                        pr.quadMatrix(Geometry.expandQuadF32(quads[qi].toList(), Geometry.DOC_MARGIN_FRACTION).toTypedArray(), scale)
                     }
                     else -> {
                         sources[i] = "template"
-                        pageRegistrar.pageMatrix(r, scale)
+                        pr.pageMatrix(r, scale)
                     }
                 }
-                val page = pageRegistrar.warpMatrix(img, matrix, scale)
+                val page = pr.warpMatrix(img, matrix, scale)
                 val (straightened, sinfo) = try {
-                    pageRegistrar.straighten(page, scale)
+                    pr.straighten(page, scale)
                 } catch (e: Throwable) {
                     page.close()
                     throw e
@@ -1345,6 +1491,7 @@ public class Recognizer(
      * come from the page pixels and need no further transform.
      */
     private fun fieldsFromPages(
+        tf: TextFieldsDetector,
         pages: List<Image>,
         placements: List<Placement>,
         rotateLicence: Boolean,
@@ -1353,7 +1500,7 @@ public class Recognizer(
         try {
             for (i in pages.indices) {
                 val (scale, dx, dy) = placements[i]
-                val onPage = textFields.predictTransform(pages[i], rotateLicence)
+                val onPage = tf.predictTransform(pages[i], rotateLicence)
                 for (field in onPage) {
                     // `int(round(box[0]*scale+dx))` etc — `pipeline/fields.py::Pipeline._fields_from_pages`. The patch
                     // is untouched: it was already cropped from the page at full resolution.
@@ -1444,8 +1591,11 @@ public class Recognizer(
         // remaining sessions, and on GPU that is retained device memory — which outlives the process's own
         // memory in how long it takes to notice.
         val failures = mutableListOf<Throwable>()
-        for (closeable in listOfNotNull(documentDetector, docTypeAngles, glare, blur, printSpoofing, lcdSpoofing, docDetector,
-            textFields, migrationFields, words, addressLines, addressTextKind, registrationStamps, cyrillic, latin, pageRegistrar) + cardRegistrars.values.filterNotNull()) {
+        for (closeable in listOfNotNull(
+            _documentDetector, _docTypeAngles, _glare, _blur, _printSpoofing, _lcdSpoofing, _docDetector,
+            _textFields, _migrationFields, _words, _addressLines, _addressTextKind, _registrationStamps,
+            _cyrillic, _latin, _pageRegistrar,
+        ) + cardRegistrars.values.filterNotNull()) {
             try {
                 closeable.close()
             } catch (e: Throwable) {

@@ -16,7 +16,7 @@ on:
         required: true
         default: all
         type: choice
-        options: [all, go, dotnet, java]
+        options: [all, go, dotnet, java, android]
 
 concurrency:
   group: ports-${{ github.ref }}
@@ -43,7 +43,7 @@ jobs:
       - name: No binaries or oversized files tracked
         run: |
           if git ls-files \
-               | grep -v '^java/gradle/wrapper/gradle-wrapper\.jar$' \
+               | grep -Ev '^(java|android)/gradle/wrapper/gradle-wrapper\.jar$' \
                | grep -Ei '\.(onnx|npz|jpg|jpeg|png|exe|dll|so|dylib|jar)$'; then
             echo "FAIL: repository must not carry models, samples or built binaries"
             exit 1
@@ -271,3 +271,38 @@ jobs:
 
       - name: Conformance
         run: python -m conformance.runner run --port java --ports-file ports.json
+
+  # ─── Android (:engine + :app) ──────────────────────────────────────────────
+  android:
+    name: android — build, zero-INTERNET & 16 KB alignment check
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'android' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Build :engine AAR and arm64-v8a APKs
+        working-directory: android
+        run: ./gradlew --no-daemon :engine:assembleRelease :app:assembleDebug :app:assembleRelease -PrdocsAbis=arm64
+
+      - name: Verify zero INTERNET permission and 16 KB APK alignment
+        run: |
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          APK=android/app/build/outputs/apk/release/app-release-unsigned.apk
+          test -f "$APK"
+          PERMS=$("$BUILD_TOOLS/aapt2" dump permissions "$APK")
+          echo "$PERMS"
+          if echo "$PERMS" | grep -q 'android.permission.INTERNET'; then
+            echo "FAIL: Android scanner APK must NOT request android.permission.INTERNET"
+            exit 1
+          fi
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
+          echo "PASS: zero INTERNET permission and 16 KB zipalign verified"

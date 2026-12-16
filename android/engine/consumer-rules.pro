@@ -1,0 +1,5 @@
+-keep class org.opencv.** { *; }
+-keep class ai.onnxruntime.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature
+-keep,includedescriptorclasses class net.russiandocs.docproc.** { *; }
+-keep,includedescriptorclasses class net.russiandocs.android.engine.** { *; }

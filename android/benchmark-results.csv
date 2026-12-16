@@ -1,0 +1,10 @@
+experiment,use_mmap,xnnpack,policy,disable_arena,page_reg,img_size,init_ms,first_ms,warm_p50_ms,warm_p95_ms,peak_pss_mb,end_pss_mb,sessions_created,passport_exact_fields,passport_total_fields,sts_exact_fields,sts_total_fields
+eager_base_cpu,true,OFF,EAGER_BASE,false,true,1500,2625.3,10057.5,5296.6,9245.9,1698.5,1379.3,11,11,11,16,16
+lazy_pinned_cpu,true,OFF,LAZY_PINNED,false,true,1500,52.4,13997.2,6529.1,9370.9,1673.2,1483.6,11,11,11,16,16
+lazy_pinned_cpu_noarena,true,OFF,LAZY_PINNED,true,true,1500,44.6,15314.6,6918.7,10013.7,748.8,434.5,11,11,11,16,16
+staged_cpu_noarena,true,OFF,STAGED,true,true,1500,45.2,13224.9,8032.8,10563.6,562.7,276.9,77,11,11,16,16
+staged_xnnpack_noarena,true,DETECTORS_ONLY,STAGED,true,true,1500,51.2,12351.6,6732.4,9835.6,721.1,445.5,77,11,11,16,16
+lazy_pinned_xnnpack_noarena,true,DETECTORS_ONLY,LAZY_PINNED,true,true,1500,45.9,12201.3,6189.4,9067.9,1109.5,786.1,11,11,11,16,16
+staged_xnnpack_pagereg_off,true,DETECTORS_ONLY,STAGED,true,false,1500,56.4,5766.4,4648.8,4782.0,527.8,451.4,77,9,11,16,16
+staged_xnnpack_2048px,true,DETECTORS_ONLY,STAGED,true,true,2048,50.5,13896.2,7306.2,9629.4,901.7,449.0,77,11,11,16,16
+staged_xnnpack_file_io,false,DETECTORS_ONLY,STAGED,true,true,1500,42.7,12887.1,7269.3,9766.0,771.7,431.1,77,11,11,16,16
