@@ -81,7 +81,7 @@ public class DocDeskewer(
         }
     }
 
-    private fun findAngle(image: Image): Double {
+    public fun findAngle(image: Image): Double {
         Io.toGray(image).use { gray ->
             val sh = max(1, (gray.height * scale).toInt())
             val sw = max(1, (gray.width * scale).toInt())

@@ -29,6 +29,8 @@ import net.russiandocs.docproc.pipeline.Device
 import net.russiandocs.docproc.pipeline.OcrTier
 import net.russiandocs.docproc.pipeline.Recognizer
 import net.russiandocs.docproc.pipeline.RunOptions
+import net.russiandocs.docproc.registration.ReadStampEntry
+import net.russiandocs.docproc.registration.RegistrationPageReader
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -44,6 +46,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     var showDiagnostics by mutableStateOf(false)
 
     private var recognizer: Recognizer? = null
+    private var registrationReader: RegistrationPageReader? = null
     private var recognizerKey: String = ""
     private var activeJob: Job? = null
     private val currentPreviewBitmap = AtomicReference<Bitmap?>(null)
@@ -137,6 +140,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         recognizer!!
                     } else {
                         recognizer?.close()
+                        registrationReader?.close()
+                        registrationReader = null
                         AndroidRuntimeConfig.resetMetrics()
                         AndroidRuntimeConfig.xnnpackMode = resolved.xnnpackMode
                         AndroidRuntimeConfig.disableCpuMemArena = resolved.disableCpuMemArena
@@ -153,6 +158,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             recognizerKey = desiredKey
                         }
                     }
+
+                    fun getRegReader(): RegistrationPageReader =
+                        registrationReader ?: RegistrationPageReader(
+                            modelsRoot = AndroidRuntimeConfig.modelsRoot,
+                            device = Device.CPU,
+                            threads = 2,
+                            staged = resolved.sessionPolicy == net.russiandocs.android.engine.SessionPolicy.STAGED,
+                        ).also { registrationReader = it }
 
                     val sink = ProgressStageSink { _, progress, label ->
                         viewModelScope.launch(Dispatchers.Main.immediate) {
@@ -176,11 +189,51 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                 wipeImages = true,
                             ),
                         ).use { res ->
+                            var effectiveDocType = res.docType
+                            var effectiveConf = res.docConfidence
+                            val finalFields = LinkedHashMap(res.ocr)
+                            val finalNormalized = HashMap(res.ocrNormalized)
+                            var stamps: List<ReadStampEntry> = emptyList()
+
+                            val isRegPage = effectiveDocType == "INTPASSPORTADDR_ALL"
+                            val canReadStamps = RegistrationPageReader.isAvailable(AndroidRuntimeConfig.modelsRoot)
+
+                            if (canReadStamps && (isRegPage || effectiveDocType == "NONE")) {
+                                val regReader = getRegReader()
+                                val targetCanvas = if (isRegPage) (res.canvas ?: img) else img
+                                val shouldRead = if (isRegPage) {
+                                    true
+                                } else {
+                                    regReader.bestStampConfidence(img) >= RegistrationPageReader.STAMP_CONF_FALLBACK
+                                }
+                                if (shouldRead) {
+                                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                                        val cur = uiState
+                                        if (cur is ScannerUiState.Processing) {
+                                            uiState = cur.copy(
+                                                stageLabel = "Чтение штампов регистрации (StampOCR v4)...",
+                                                progress = 0.88f,
+                                            )
+                                        }
+                                    }
+                                    val regReading = regReader.readCanvas(targetCanvas)
+                                    stamps = regReading.stamps
+                                    if (stamps.isNotEmpty()) {
+                                        if (effectiveDocType == "NONE") {
+                                            effectiveDocType = "INTPASSPORTADDR_ALL"
+                                            effectiveConf = stamps.maxOf { it.confidence }
+                                        }
+                                        val primary = stamps.firstOrNull { it.current } ?: stamps.first()
+                                        populateStampFields(primary, finalFields, finalNormalized)
+                                    }
+                                }
+                            }
+
                             val runMs = (System.nanoTime() - tRun0) / 1e6
                             val mem = MemorySnapshot.capture()
-                            val canvasPreview = res.canvas?.let { AndroidImageCodec.toPreviewBitmap(it) }
+                            val canvasPreview = (res.canvas ?: img).let { AndroidImageCodec.toPreviewBitmap(it) }
 
-                            if (res.docType == "NONE" || res.ocr.isEmpty()) {
+                            if (effectiveDocType == "NONE" || (finalFields.isEmpty() && stamps.isEmpty())) {
                                 ScannerUiState.Unrecognized(
                                     title = "Документ не распознан",
                                     message = "Попробуйте убрать блики, положить документ на контрастный фон и сфотографировать целиком.",
@@ -192,13 +245,14 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                 }
                                 ScannerUiState.Result(
                                     ScanSuccessState(
-                                        docType = res.docType,
-                                        confidence = res.docConfidence,
-                                        fields = LinkedHashMap(res.ocr),
-                                        normalizedDates = HashMap(res.ocrNormalized),
+                                        docType = effectiveDocType,
+                                        confidence = effectiveConf,
+                                        fields = finalFields,
+                                        normalizedDates = finalNormalized,
                                         fieldChecks = HashMap(res.fieldChecks),
                                         quality = LinkedHashMap(res.quality),
                                         leasingDetected = res.leasing?.get("leasing") == true,
+                                        stamps = stamps,
                                         previewBitmap = canvasPreview ?: inputThumb,
                                         runMs = runMs,
                                         peakPssMb = mem.totalPssMb,
@@ -249,11 +303,30 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    private fun populateStampFields(
+        stamp: ReadStampEntry,
+        outFields: LinkedHashMap<String, String>,
+        outNormalized: HashMap<String, String>,
+    ) {
+        stamp.fields["date"]?.takeIf { it.isNotBlank() }?.let { rawDate ->
+            outFields["Reg_date"] = rawDate
+            stamp.canonicalDate?.let { outNormalized["Reg_date"] = it }
+        }
+        stamp.fields["addr_line"]?.takeIf { it.isNotBlank() }?.let { outFields["Address"] = it }
+        stamp.fields["house"]?.takeIf { it.isNotBlank() }?.let { outFields["House_number"] = it }
+        stamp.fields["korp"]?.takeIf { it.isNotBlank() }?.let { outFields["Korp_number"] = it }
+        stamp.fields["flat"]?.takeIf { it.isNotBlank() }?.let { outFields["Apartment_number"] = it }
+        stamp.fields["code"]?.takeIf { it.isNotBlank() }?.let { outFields["Issue_organisation_code"] = it }
+        stamp.fields["issuer_line"]?.takeIf { it.isNotBlank() }?.let { outFields["Issue_organization_ru"] = it }
+    }
+
     override fun onCleared() {
         super.onCleared()
         activeJob?.cancel()
         recognizer?.close()
         recognizer = null
+        registrationReader?.close()
+        registrationReader = null
         currentPreviewBitmap.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
     }
 }

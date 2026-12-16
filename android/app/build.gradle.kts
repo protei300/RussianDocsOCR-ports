@@ -23,7 +23,7 @@ val generatedAssetsDir = file("build/generated/rdocsAssets")
 val generatedDebugDemoAssetsDir = file("build/generated/rdocsDebugDemoAssets")
 val generatedTestAssetsDir = file("build/generated/rdocsTestAssets")
 
-// Base-accurate profile (177.77 MB models + 4.23 MB templates/config) covering 15 of 17 document types.
+// Base-accurate + StampOCR v4 profile (14 models, ~250 MB uncompressed .onnx via mmap) covering 16 types including registration stamps.
 val baseModelSubdirs = listOf(
     "Blur",
     "Borders",
@@ -33,7 +33,10 @@ val baseModelSubdirs = listOf(
     "LCDSpoofing",
     "OCR/cyrillic_accurate",
     "OCR/latin_accurate",
+    "OCR/stamp_v4",
     "PrintSpoofing",
+    "RegistrationStamps",
+    "StampFields",
     "TextFields",
     "Words",
 )
@@ -76,6 +79,7 @@ val baseConformanceCases = listOf(
     "EXTPASSPORT_2003-synth_01_EXTPASSPORT_2003",
     "INTPASSPORT_1997-synth_01_INTPASSPORT_1997",
     "INTPASSPORT_2011-synth_01_INTPASSPORT_2011",
+    "INTPASSPORTADDR_ALL-synth_01_INTPASSPORTADDR_ALL",
     "SNILS_1996-synth_01_SNILS_1996",
     "SNILS_2019-synth_01_SNILS_2019",
     "STSBACK_1996-synth_01_STSBACK_1996",
@@ -89,6 +93,7 @@ val syncDebugDemoAssets by tasks.registering(Sync::class) {
     val matDir = File(referenceRootDir, "conformance/material")
     val demoFiles = listOf(
         "INTPASSPORT_2011/synth_01_INTPASSPORT_2011.jpg",
+        "INTPASSPORTADDR_ALL/synth_01_INTPASSPORTADDR_ALL.jpg",
         "STS_2019/synth_01_STS_2019.jpg",
         "DL_2020/synth_01_DL_2020.jpg",
         "SNILS_1996/synth_01_SNILS_1996.jpg",

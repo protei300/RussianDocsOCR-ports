@@ -32,6 +32,11 @@ object DocFormatting {
             subtitle = "Разворот 2–3 стр., MRZ + проверка полей",
         ),
         DemoDocument(
+            assetPath = "demo/synth_01_INTPASSPORTADDR_ALL.jpg",
+            title = "Паспорт · прописка (штамп)",
+            subtitle = "Штампы регистрации (StampOCR v4: печать и рукопись)",
+        ),
+        DemoDocument(
             assetPath = "demo/synth_01_STS_2019.jpg",
             title = "СТС · лицевая (2019)",
             subtitle = "Госномер, VIN, марка, серия и номер",
@@ -112,8 +117,17 @@ object DocFormatting {
         "MRZ" to "Машиночитаемая зона (MRZ)",
         "Address" to "Адрес регистрации",
         "Address_has_handwritten" to "Рукописный текст",
+        "Reg_date" to "Дата регистрации",
         "House_number" to "Дом",
+        "Korp_number" to "Корпус / строение",
         "Apartment_number" to "Квартира",
+        "Stamp_date" to "Дата штампа",
+        "Stamp_addr_line" to "Адрес",
+        "Stamp_house" to "Дом",
+        "Stamp_korp" to "Корпус",
+        "Stamp_flat" to "Квартира",
+        "Stamp_code" to "Код подразделения",
+        "Stamp_issuer_line" to "Орган регистрации",
         "Act_number" to "Номер актовой записи",
         "Act_date" to "Дата составления акта",
         "Father_last_name_ru" to "Отец · фамилия",
@@ -143,7 +157,8 @@ object DocFormatting {
         "Vehicle_year", "Vehicle_color", "Body_number", "Chassis_number",
         "Engine_power", "Eco_class", "Max_mass", "Curb_mass", "PTS_number",
         "Type_approval", "Special_marks",
-        "Address", "Act_number", "Act_date",
+        "Address", "Reg_date", "House_number", "Korp_number", "Apartment_number",
+        "Act_number", "Act_date",
         "Father_last_name_ru", "Father_first_middle_ru", "Father_birth_date",
         "Mother_last_name_ru", "Mother_first_middle_ru", "Mother_birth_date",
         "MRZ",
@@ -318,6 +333,24 @@ object DocFormatting {
         if (docType.startsWith("DL")) {
             fields["Driver_class"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 presets += CopyPreset("cats", "Категории", it)
+            }
+        }
+
+        if (docType.startsWith("INTPASSPORTADDR")) {
+            val fullAddr = listOfNotNull(
+                fields["Address"]?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() },
+                fields["House_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "д. $it" },
+                fields["Korp_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "корп. $it" },
+                fields["Apartment_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "кв. $it" },
+            ).joinToString(", ")
+            if (fullAddr.isNotEmpty()) {
+                presets += CopyPreset("full_addr", "Полный адрес", fullAddr)
+            }
+            fields["Reg_date"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("reg_date", "Дата регистрации", it)
+            }
+            fields["Issue_organisation_code"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("reg_code", "Код подразделения", it)
             }
         }
 

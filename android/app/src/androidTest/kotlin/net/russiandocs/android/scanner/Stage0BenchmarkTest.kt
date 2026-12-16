@@ -21,6 +21,7 @@ import net.russiandocs.docproc.pipeline.Device
 import net.russiandocs.docproc.pipeline.OcrTier
 import net.russiandocs.docproc.pipeline.Recognizer
 import net.russiandocs.docproc.pipeline.RunOptions
+import net.russiandocs.docproc.registration.RegistrationPageReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.FixMethodOrder
@@ -366,4 +367,39 @@ class Stage0BenchmarkTest {
     @Test fun test03g_stagedPageRegOff() = runSingleExperiment("staged_xnnpack_pagereg_off", true, XnnpackMode.DETECTORS_ONLY, SessionPolicy.STAGED, true, false, 1500)
     @Test fun test03h_staged2048pxNoArena() = runSingleExperiment("staged_xnnpack_2048px", true, XnnpackMode.DETECTORS_ONLY, SessionPolicy.STAGED, true, true, 2048)
     @Test fun test03i_stagedFileIoNoArena() = runSingleExperiment("staged_xnnpack_file_io", false, XnnpackMode.DETECTORS_ONLY, SessionPolicy.STAGED, true, true, 1500)
+
+    @Test
+    fun test04_stampOcrV4RegistrationParity() {
+        val appCtx = InstrumentationRegistry.getInstrumentation().targetContext
+        NativeLibraries.load()
+        AndroidAssetsSetup.prepare(appCtx, useMmap = true, forceExtract = true)
+        AndroidRuntimeConfig.resetMetrics()
+        AndroidRuntimeConfig.xnnpackMode = XnnpackMode.DETECTORS_ONLY
+        AndroidRuntimeConfig.disableCpuMemArena = true
+
+        assertTrue("RegistrationPageReader models must be bundled", RegistrationPageReader.isAvailable(AndroidRuntimeConfig.modelsRoot))
+        val t0 = System.nanoTime()
+        RegistrationPageReader(
+            modelsRoot = AndroidRuntimeConfig.modelsRoot,
+            device = Device.CPU,
+            threads = 2,
+            staged = false,
+        ).use { reader ->
+            decodeTestAssetRgb("conformance/material/INTPASSPORTADDR_ALL/synth_01_INTPASSPORTADDR_ALL.jpg").use { img ->
+                val reading = reader.readCanvas(img)
+                val ms = (System.nanoTime() - t0) / 1e6
+                val mem = MemorySnapshot.capture()
+                Log.i(TAG, String.format(Locale.US, "STAMP_OCR_V4: stamps=%d time=%.1f ms PSS=%.1f MB", reading.stamps.size, ms, mem.totalPssMb))
+                assertEquals("Expected 1 stamp on synthetic registration page", 1, reading.stamps.size)
+                val st = reading.stamps[0]
+                Log.i(TAG, "STAMP_OCR_V4 fields: ${st.fields} (kind=${st.kind}, conf=${st.confidence}, current=${st.current}, date=${st.canonicalDate})")
+                assertEquals("registered", st.kind)
+                assertTrue(st.current)
+                assertEquals("21 ОКТЯБРЯ 2012", st.fields["date"])
+                assertEquals("786-093", st.fields["code"])
+                assertEquals("ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ", st.fields["issuer_line"])
+                assertEquals("ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76", st.fields["addr_line"])
+            }
+        }
+    }
 }

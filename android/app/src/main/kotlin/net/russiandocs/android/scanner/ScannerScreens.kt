@@ -95,6 +95,7 @@ import net.russiandocs.android.engine.PerformanceProfile
 import net.russiandocs.android.engine.ResolvedRuntimeProfile
 import net.russiandocs.docproc.pipeline.FieldChecks
 import net.russiandocs.docproc.pipeline.FieldVerdict
+import net.russiandocs.docproc.registration.ReadStampEntry
 import java.util.Locale
 
 data class ScanSuccessState(
@@ -105,6 +106,7 @@ data class ScanSuccessState(
     val fieldChecks: Map<String, FieldVerdict>,
     val quality: Map<String, String>,
     val leasingDetected: Boolean,
+    val stamps: List<ReadStampEntry> = emptyList(),
     val previewBitmap: Bitmap?,
     val runMs: Double,
     val peakPssMb: Double,
@@ -273,7 +275,7 @@ fun ScanHomeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Паспорт · Загран · СТС · ВУ · СНИЛС · Свидетельство",
+                        text = "Паспорт · Прописка · Загран · СТС · ВУ · СНИЛС",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -579,6 +581,28 @@ fun ResultScreen(
                 }
             }
 
+            // 2b. Registration stamps breakdown (when multiple stamps or deregistrations are present)
+            if (data.stamps.isNotEmpty()) {
+                item {
+                    Text(
+                        text = "Штампы регистрации (${data.stamps.size})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+                    )
+                }
+                items(data.stamps, key = { "stamp_${it.index}" }) { stamp ->
+                    StampSummaryCard(
+                        stamp = stamp,
+                        dark = dark,
+                        onCopy = { text ->
+                            val title = if (stamp.current) "Действующая регистрация" else "Штамп #${stamp.index}"
+                            onCopyText(title, text)
+                        },
+                    )
+                }
+            }
+
             // 3. Recognized fields header
             item {
                 Row(
@@ -796,6 +820,75 @@ private fun FieldRowCard(
                     contentDescription = "Копировать",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StampSummaryCard(
+    stamp: ReadStampEntry,
+    dark: Boolean,
+    onCopy: (String) -> Unit,
+) {
+    val badgeText = when {
+        stamp.current -> "Действующая регистрация"
+        stamp.kind == "deregistered" -> stamp.cancels?.let { "Снят с учёта (отменяет #$it)" } ?: "Снят с учёта"
+        stamp.kind == "registered" -> "Регистрация (архив)"
+        else -> "Штамп #${stamp.index}"
+    }
+    val isCurrentOrReg = stamp.current || stamp.kind == "registered"
+    val fullText = buildString {
+        stamp.fields["date"]?.let { appendLine("Дата: $it") }
+        stamp.fields["addr_line"]?.let { appendLine("Адрес: ${it.replace('\n', ' ')}") }
+        val details = listOfNotNull(
+            stamp.fields["house"]?.let { "д. $it" },
+            stamp.fields["korp"]?.let { "корп. $it" },
+            stamp.fields["flat"]?.let { "кв. $it" },
+        ).joinToString(", ")
+        if (details.isNotEmpty()) appendLine(details)
+        stamp.fields["code"]?.let { appendLine("Код подразделения: $it") }
+        stamp.fields["issuer_line"]?.let { appendLine("Орган: ${it.replace('\n', ' ')}") }
+    }.trim()
+
+    OutlinedCard(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.outlinedCardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            width = if (stamp.current) 1.5.dp else 1.dp,
+            color = if (stamp.current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { if (fullText.isNotEmpty()) onCopy(fullText) },
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusPill(text = badgeText, ok = isCurrentOrReg, dark = dark)
+                Icon(
+                    imageVector = Icons.Rounded.ContentCopy,
+                    contentDescription = "Копировать штамп",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (fullText.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = fullText,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            } else {
+                Text(
+                    text = "Текст штампа не удалось прочитать",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }
