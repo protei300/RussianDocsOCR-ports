@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.androidApplication)
     alias(libs.plugins.kotlinSerialization)
+    alias(libs.plugins.kotlinCompose)
 }
 
 // Locate local model weights root without committing any binaries to git.
@@ -19,6 +20,7 @@ val modelsRootDir: File = run {
 val referenceRootDir: File = file("../../reference")
 
 val generatedAssetsDir = file("build/generated/rdocsAssets")
+val generatedDebugDemoAssetsDir = file("build/generated/rdocsDebugDemoAssets")
 val generatedTestAssetsDir = file("build/generated/rdocsTestAssets")
 
 // Base-accurate profile (177.77 MB models + 4.23 MB templates/config) covering 15 of 17 document types.
@@ -81,6 +83,23 @@ val baseConformanceCases = listOf(
     "STS_1996-synth_01_STS_1996",
     "STS_2019-synth_01_STS_2019",
 )
+
+val syncDebugDemoAssets by tasks.registering(Sync::class) {
+    into(generatedDebugDemoAssetsDir)
+    val matDir = File(referenceRootDir, "conformance/material")
+    val demoFiles = listOf(
+        "INTPASSPORT_2011/synth_01_INTPASSPORT_2011.jpg",
+        "STS_2019/synth_01_STS_2019.jpg",
+        "DL_2020/synth_01_DL_2020.jpg",
+        "SNILS_1996/synth_01_SNILS_1996.jpg",
+    )
+    for (rel in demoFiles) {
+        val f = File(matDir, rel)
+        if (f.isFile) {
+            from(f) { into("demo") }
+        }
+    }
+}
 
 val syncConformanceTestAssets by tasks.registering(Sync::class) {
     into(generatedTestAssetsDir)
@@ -153,6 +172,11 @@ android {
         }
     }
 
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -162,6 +186,9 @@ android {
         getByName("main") {
             assets.directories.add(generatedAssetsDir.path)
         }
+        getByName("debug") {
+            assets.directories.add(generatedDebugDemoAssetsDir.path)
+        }
         getByName("androidTest") {
             assets.directories.add(generatedTestAssetsDir.path)
         }
@@ -169,7 +196,7 @@ android {
 }
 
 tasks.named("preBuild") {
-    dependsOn(syncModelsAssets, syncConformanceTestAssets)
+    dependsOn(syncModelsAssets, syncDebugDemoAssets, syncConformanceTestAssets)
 }
 
 dependencies {
@@ -177,8 +204,21 @@ dependencies {
     implementation(libs.androidxCoreKtx)
     implementation(libs.androidxAppcompat)
     implementation(libs.androidxActivityKtx)
+    implementation(libs.androidxActivityCompose)
     implementation(libs.material)
     implementation(libs.kotlinxCoroutinesAndroid)
+
+    implementation(platform(libs.composeBom))
+    implementation(libs.composeUi)
+    implementation(libs.composeUiGraphics)
+    implementation(libs.composeUiToolingPreview)
+    implementation(libs.composeMaterial3)
+    implementation(libs.composeMaterialIcons)
+
+    implementation(libs.cameraxCore)
+    implementation(libs.cameraxCamera2)
+    implementation(libs.cameraxLifecycle)
+    implementation(libs.cameraxView)
 
     androidTestImplementation(libs.androidxTestExtJunit)
     androidTestImplementation(libs.androidxTestRunner)

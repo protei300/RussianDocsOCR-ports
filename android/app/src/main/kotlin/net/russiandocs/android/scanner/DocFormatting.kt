@@ -1,0 +1,331 @@
+package net.russiandocs.android.scanner
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import net.russiandocs.docproc.pipeline.FieldChecks
+import net.russiandocs.docproc.pipeline.FieldVerdict
+
+data class CopyPreset(
+    val id: String,
+    val label: String,
+    val text: String,
+)
+
+data class QualityChipData(
+    val label: String,
+    val ok: Boolean,
+)
+
+data class DemoDocument(
+    val assetPath: String,
+    val title: String,
+    val subtitle: String,
+)
+
+object DocFormatting {
+
+    val DEMO_DOCUMENTS: List<DemoDocument> = listOf(
+        DemoDocument(
+            assetPath = "demo/synth_01_INTPASSPORT_2011.jpg",
+            title = "Паспорт РФ (2011)",
+            subtitle = "Разворот 2–3 стр., MRZ + проверка полей",
+        ),
+        DemoDocument(
+            assetPath = "demo/synth_01_STS_2019.jpg",
+            title = "СТС · лицевая (2019)",
+            subtitle = "Госномер, VIN, марка, серия и номер",
+        ),
+        DemoDocument(
+            assetPath = "demo/synth_01_DL_2020.jpg",
+            title = "Водительское (2020)",
+            subtitle = "ФИО, даты действия, номер и категории",
+        ),
+        DemoDocument(
+            assetPath = "demo/synth_01_SNILS_1996.jpg",
+            title = "СНИЛС (1996)",
+            subtitle = "Номер СНИЛС с проверкой контрольного числа",
+        ),
+    )
+
+    private val DOC_TITLES: Map<String, String> = mapOf(
+        "INTPASSPORT_2011" to "Паспорт РФ (2011)",
+        "INTPASSPORT_1997" to "Паспорт РФ (1997)",
+        "INTPASSPORTADDR_ALL" to "Паспорт РФ · прописка",
+        "EXTPASSPORTBIO_2007" to "Загранпаспорт биометрический",
+        "EXTPASSPORT_2003" to "Загранпаспорт (старого образца)",
+        "DL_2020" to "Водительское удостоверение (2020)",
+        "DL_2011" to "Водительское удостоверение (2011)",
+        "DLBACK_ALL" to "Водительское · обратная сторона",
+        "STS_2019" to "СТС · лицевая сторона (2019)",
+        "STS_1996" to "СТС · лицевая сторона (1996)",
+        "STSBACK_2019" to "СТС · обратная сторона (2019)",
+        "STSBACK_1996" to "СТС · обратная сторона (1996)",
+        "SNILS_2019" to "СНИЛС (2019)",
+        "SNILS_1996" to "СНИЛС (1996)",
+        "BIRTHCERT_2018" to "Свидетельство о рождении (2018)",
+        "BIRTHCERT_1998" to "Свидетельство о рождении (1998)",
+        "MIGRATIONCARD_ALL" to "Миграционная карта",
+        "NONE" to "Документ не распознан",
+    )
+
+    private val FIELD_LABELS: Map<String, String> = mapOf(
+        "Last_name_ru" to "Фамилия",
+        "First_name_ru" to "Имя",
+        "Middle_name_ru" to "Отчество",
+        "Last_name_en" to "Фамилия (лат.)",
+        "First_name_en" to "Имя (лат.)",
+        "Middle_name_en" to "Отчество (лат.)",
+        "Sex_ru" to "Пол",
+        "Sex_en" to "Пол (лат.)",
+        "Birth_date" to "Дата рождения",
+        "Birth_place_ru" to "Место рождения",
+        "Birth_place_en" to "Место рождения (лат.)",
+        "Citizenship" to "Гражданство",
+        "Licence_number" to "Серия и номер",
+        "Issue_date" to "Дата выдачи",
+        "Expiration_date" to "Действителен до",
+        "Issue_organisation_code" to "Код подразделения",
+        "Issue_organization_ru" to "Кем выдан",
+        "Issue_organization_en" to "Кем выдан (лат.)",
+        "Issue_place_ru" to "Место выдачи",
+        "Living_region_ru" to "Регион проживания",
+        "Living_region_en" to "Регион (лат.)",
+        "Driver_class" to "Категории",
+        "Reg_number" to "Госномер",
+        "VIN" to "VIN",
+        "Vehicle_make_ru" to "Марка, модель",
+        "Vehicle_make_en" to "Марка, модель (лат.)",
+        "Vehicle_type" to "Тип ТС",
+        "Vehicle_category" to "Категория ТС",
+        "Vehicle_year" to "Год выпуска",
+        "Vehicle_color" to "Цвет",
+        "Chassis_number" to "Шасси (рама)",
+        "Body_number" to "Кузов (кабина)",
+        "Engine_power" to "Мощность двигателя",
+        "Eco_class" to "Экологический класс",
+        "Max_mass" to "Разрешённая макс. масса",
+        "Curb_mass" to "Масса без нагрузки",
+        "PTS_number" to "ПТС",
+        "Type_approval" to "ОТТС",
+        "Special_marks" to "Особые отметки",
+        "MRZ" to "Машиночитаемая зона (MRZ)",
+        "Address" to "Адрес регистрации",
+        "Address_has_handwritten" to "Рукописный текст",
+        "House_number" to "Дом",
+        "Apartment_number" to "Квартира",
+        "Act_number" to "Номер актовой записи",
+        "Act_date" to "Дата составления акта",
+        "Father_last_name_ru" to "Отец · фамилия",
+        "Father_first_middle_ru" to "Отец · имя, отчество",
+        "Father_birth_date" to "Отец · дата рождения",
+        "Mother_last_name_ru" to "Мать · фамилия",
+        "Mother_first_middle_ru" to "Мать · имя, отчество",
+        "Mother_birth_date" to "Мать · дата рождения",
+        "Card_series" to "Серия карты",
+        "Card_number" to "Номер карты",
+        "Visa_number" to "Номер визы",
+        "Visit_purpose" to "Цель визита",
+        "Inviting_party" to "Приглашающая сторона",
+        "Stay_from" to "Срок пребывания с",
+        "Stay_to" to "Срок пребывания по",
+    )
+
+    private val FIELD_ORDER: List<String> = listOf(
+        "Last_name_ru", "First_name_ru", "Middle_name_ru",
+        "Last_name_en", "First_name_en", "Middle_name_en",
+        "Licence_number", "Reg_number", "VIN",
+        "Birth_date", "Sex_ru", "Sex_en", "Birth_place_ru", "Birth_place_en",
+        "Issue_date", "Expiration_date", "Issue_organisation_code",
+        "Issue_organization_ru", "Issue_organization_en", "Issue_place_ru",
+        "Driver_class", "Living_region_ru", "Living_region_en",
+        "Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type", "Vehicle_category",
+        "Vehicle_year", "Vehicle_color", "Body_number", "Chassis_number",
+        "Engine_power", "Eco_class", "Max_mass", "Curb_mass", "PTS_number",
+        "Type_approval", "Special_marks",
+        "Address", "Act_number", "Act_date",
+        "Father_last_name_ru", "Father_first_middle_ru", "Father_birth_date",
+        "Mother_last_name_ru", "Mother_first_middle_ru", "Mother_birth_date",
+        "MRZ",
+    )
+
+    private val prettyJson = Json { prettyPrint = true }
+
+    fun docTitle(docType: String): String = DOC_TITLES[docType] ?: docType
+
+    fun fieldLabel(key: String, docType: String): String {
+        if (key == "Licence_number") {
+            return when {
+                docType.startsWith("SNILS") -> "Номер СНИЛС"
+                docType.startsWith("EXTPASSPORT") -> "Номер загранпаспорта"
+                docType.startsWith("DL") -> "Номер ВУ"
+                docType.startsWith("STS") -> "Серия и номер СТС"
+                docType.startsWith("BIRTHCERT") -> "Серия и номер"
+                else -> "Серия и номер"
+            }
+        }
+        return FIELD_LABELS[key] ?: key.replace('_', ' ')
+    }
+
+    fun sortFieldKeys(keys: Collection<String>): List<String> {
+        val rank = FIELD_ORDER.withIndex().associate { it.value to it.index }
+        return keys.sortedWith(compareBy({ rank[it] ?: Int.MAX_VALUE }, { it }))
+    }
+
+    fun buildQualityChips(quality: Map<String, String>): List<QualityChipData> {
+        val chips = mutableListOf<QualityChipData>()
+        quality["Glare"]?.let { v ->
+            val ok = v.equals("good", ignoreCase = true)
+            chips += QualityChipData(if (ok) "Без бликов" else "Есть блики", ok)
+        }
+        quality["Blur"]?.let { v ->
+            val ok = v.equals("good", ignoreCase = true)
+            chips += QualityChipData(if (ok) "Чёткий кадр" else "Размытие", ok)
+        }
+        val printFake = quality["PrintSpoofing"]?.equals("FAKE", ignoreCase = true) == true
+        val lcdFake = quality["LCDSpoofing"]?.equals("FAKE", ignoreCase = true) == true
+        if (quality.containsKey("PrintSpoofing") || quality.containsKey("LCDSpoofing")) {
+            val ok = !printFake && !lcdFake
+            val text = when {
+                lcdFake -> "Снято с экрана"
+                printFake -> "Копия / печать"
+                else -> "Оригинал"
+            }
+            chips += QualityChipData(text, ok)
+        }
+        return chips
+    }
+
+    fun verdictSummary(verdict: FieldVerdict?): Pair<String, String?>? {
+        if (verdict == null) return null
+        return when (verdict.status) {
+            FieldChecks.VERIFIED -> "Проверено" to null
+            FieldChecks.MISMATCH -> {
+                val failed = verdict.checks.firstOrNull { it.result != "ok" }
+                val hint = when {
+                    failed == null -> "Проверьте значение"
+                    failed.id.startsWith("MRZ") ->
+                        failed.reference?.let { "Не совпало с MRZ ($it)" } ?: "Не совпало с MRZ"
+                    failed.id.startsWith("SNILS") -> "Ошибка контрольного числа"
+                    failed.id.startsWith("DATE") -> "Проверьте формат или порядок дат"
+                    else -> "Проверьте формат (${failed.id})"
+                }
+                "Проверьте" to hint
+            }
+            else -> null
+        }
+    }
+
+    fun buildFormattedText(docType: String, fields: Map<String, String>): String {
+        val sb = StringBuilder()
+        sb.appendLine(docTitle(docType))
+        for (k in sortFieldKeys(fields.keys)) {
+            val v = fields[k]?.trim().orEmpty()
+            if (v.isEmpty()) continue
+            sb.appendLine("${fieldLabel(k, docType)}: $v")
+        }
+        return sb.toString().trim()
+    }
+
+    fun buildJsonText(docType: String, fields: Map<String, String>): String {
+        val content = LinkedHashMap<String, JsonPrimitive>()
+        content["doc_type"] = JsonPrimitive(docType)
+        for (k in sortFieldKeys(fields.keys)) {
+            val v = fields[k] ?: continue
+            content[k] = JsonPrimitive(v)
+        }
+        return prettyJson.encodeToString(JsonObject.serializer(), JsonObject(content))
+    }
+
+    fun buildCopyPresets(
+        docType: String,
+        fields: Map<String, String>,
+        normalizedDates: Map<String, String>,
+    ): List<CopyPreset> {
+        val presets = mutableListOf<CopyPreset>()
+
+        val fioRu = listOfNotNull(
+            fields["Last_name_ru"]?.trim()?.takeIf { it.isNotEmpty() },
+            fields["First_name_ru"]?.trim()?.takeIf { it.isNotEmpty() },
+            fields["Middle_name_ru"]?.trim()?.takeIf { it.isNotEmpty() },
+        ).joinToString(" ")
+
+        val fioEn = listOfNotNull(
+            fields["Last_name_en"]?.trim()?.takeIf { it.isNotEmpty() },
+            fields["First_name_en"]?.trim()?.takeIf { it.isNotEmpty() },
+        ).joinToString(" ")
+
+        if (fioRu.isNotEmpty()) {
+            presets += CopyPreset("fio", "ФИО", fioRu)
+        } else if (fioEn.isNotEmpty()) {
+            presets += CopyPreset("fio_en", "ФИО (лат.)", fioEn)
+        }
+
+        val num = fields["Licence_number"]?.trim().orEmpty()
+        if (num.isNotEmpty()) {
+            val label = when {
+                docType.startsWith("SNILS") -> "Номер СНИЛС"
+                docType.startsWith("DL") -> "Номер ВУ"
+                else -> "Серия и номер"
+            }
+            presets += CopyPreset("num", label, num)
+        }
+
+        if (docType.startsWith("INTPASSPORT") && !docType.startsWith("INTPASSPORTADDR")) {
+            val lines = mutableListOf<String>()
+            if (fioRu.isNotEmpty()) lines += fioRu
+            val dob = normalizedDates["Birth_date"] ?: fields["Birth_date"]
+            if (!dob.isNullOrBlank()) lines += "Дата рождения: $dob"
+            if (num.isNotEmpty()) lines += "Паспорт: $num"
+            val org = fields["Issue_organization_ru"]?.trim().orEmpty()
+            val issDate = normalizedDates["Issue_date"] ?: fields["Issue_date"]
+            val code = fields["Issue_organisation_code"]?.trim().orEmpty()
+            val issued = buildString {
+                if (org.isNotEmpty()) append("Выдан: $org")
+                if (!issDate.isNullOrBlank()) {
+                    if (isNotEmpty()) append(", ")
+                    append(issDate)
+                }
+                if (code.isNotEmpty()) {
+                    if (isNotEmpty()) append(", ")
+                    append("код $code")
+                }
+            }
+            if (issued.isNotEmpty()) lines += issued
+            if (lines.size >= 2) {
+                presets += CopyPreset("form_block", "Для анкеты", lines.joinToString("\n"))
+            }
+        }
+
+        if (docType.startsWith("STS")) {
+            fields["Reg_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("reg", "Госномер", it)
+            }
+            fields["VIN"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("vin", "VIN", it)
+            }
+            val summary = listOfNotNull(
+                fields["Vehicle_make_ru"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "ТС: $it" },
+                fields["Reg_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "Госномер: $it" },
+                fields["VIN"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "VIN: $it" },
+                num.takeIf { it.isNotEmpty() }?.let { "СТС: $it" },
+            ).joinToString("\n")
+            if (summary.isNotEmpty()) {
+                presets += CopyPreset("sts_short", "СТС кратко", summary)
+            }
+        }
+
+        if (docType.startsWith("DL")) {
+            fields["Driver_class"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("cats", "Категории", it)
+            }
+        }
+
+        val allText = buildFormattedText(docType, fields)
+        if (allText.isNotEmpty()) {
+            presets += CopyPreset("all", "Всё текстом", allText)
+            presets += CopyPreset("json", "JSON", buildJsonText(docType, fields))
+        }
+        return presets
+    }
+}

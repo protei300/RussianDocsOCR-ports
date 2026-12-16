@@ -1,249 +1,276 @@
 package net.russiandocs.android.scanner
 
+import android.Manifest
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.LinearLayout
-import android.widget.ScrollView
-import android.widget.TextView
-import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AppCompatActivity
-import androidx.lifecycle.lifecycleScope
-import kotlinx.coroutines.Dispatchers
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import net.russiandocs.android.engine.AndroidAssetsSetup
-import net.russiandocs.android.engine.AndroidRuntimeConfig
-import net.russiandocs.android.engine.MemorySnapshot
-import net.russiandocs.android.engine.SessionPolicy
-import net.russiandocs.android.engine.XnnpackMode
-import net.russiandocs.docproc.NativeLibraries
-import net.russiandocs.docproc.imaging.Io
-import net.russiandocs.docproc.pipeline.Device
-import net.russiandocs.docproc.pipeline.OcrTier
-import net.russiandocs.docproc.pipeline.Recognizer
-import net.russiandocs.docproc.pipeline.RunOptions
-import java.util.Locale
+import net.russiandocs.android.engine.DeviceProfileResolver
 
-class MainActivity : AppCompatActivity() {
+class MainActivity : ComponentActivity() {
 
-    private lateinit var statusView: TextView
-    private lateinit var fieldsContainer: LinearLayout
-    private lateinit var cbXnnpack: CheckBox
-    private lateinit var cbPageReg: CheckBox
-    private var recognizer: Recognizer? = null
-    private var recognizerKey: String = ""
-    private var lastOcrText: String = ""
+    private val viewModel: ScannerViewModel by viewModels()
+    private var hasCameraPermission by mutableStateOf(false)
+    private var isCapturing by mutableStateOf(false)
 
     private val pickImageLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null) {
-            recognizeUri(uri)
+            viewModel.recognizeUri(uri)
         }
+    }
+
+    private val requestCameraLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        hasCameraPermission = granted
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setFlags(
-            WindowManager.LayoutParams.FLAG_SECURE,
-            WindowManager.LayoutParams.FLAG_SECURE,
-        )
+        enableEdgeToEdge()
 
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            val pad = (16 * resources.displayMetrics.density).toInt()
-            setPadding(pad, pad, pad, pad)
+        // Privacy by default: block screenshots & recent-apps thumbnail in release builds unconditionally.
+        val allowScreenCapture = BuildConfig.DEBUG && intent?.getBooleanExtra(EXTRA_ALLOW_CAPTURE, false) == true
+        if (!allowScreenCapture) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE,
+            )
         }
 
-        val title = TextView(this).apply {
-            text = "RussianDocsOCR Offline Spike (0 INTERNET)"
-            textSize = 18f
-        }
-        root.addView(title)
+        hasCameraPermission = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
 
-        cbXnnpack = CheckBox(this).apply {
-            text = "XNNPACK (detectors only)"
-            isChecked = false
-        }
-        cbPageReg = CheckBox(this).apply {
-            text = "PageRegistrar (SIFT + LSD)"
-            isChecked = true
-        }
-        root.addView(cbXnnpack)
-        root.addView(cbPageReg)
-
-        val btnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val btnPick = Button(this).apply {
-            text = "Выбрать фото"
-            setOnClickListener { pickImageLauncher.launch(arrayOf("image/*")) }
-        }
-        val btnShare = Button(this).apply {
-            text = "Поделиться"
-            setOnClickListener {
-                if (lastOcrText.isNotEmpty()) {
-                    val intent = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_TEXT, lastOcrText)
-                    }
-                    startActivity(Intent.createChooser(intent, "Отправить реквизиты"))
+        setContent {
+            RussianDocsScannerTheme {
+                val snackbarHostState = remember { SnackbarHostState() }
+                val uiScope = rememberCoroutineScope()
+                val cameraController = remember { CameraCaptureController() }
+                val resolvedProfile = remember(viewModel.selectedProfile) {
+                    DeviceProfileResolver.resolve(this, viewModel.selectedProfile)
                 }
-            }
-        }
-        val btnClear = Button(this).apply {
-            text = "Очистить"
-            setOnClickListener {
-                lastOcrText = ""
-                fieldsContainer.removeAllViews()
-                statusView.text = "Очищено. Данные не сохраняются."
-            }
-        }
-        btnRow.addView(btnPick)
-        btnRow.addView(btnShare)
-        btnRow.addView(btnClear)
-        root.addView(btnRow)
 
-        statusView = TextView(this).apply {
-            text = "Готово к работе офлайн. Выберите изображение документа."
-            textSize = 13f
-        }
-        root.addView(statusView)
+                var showDemoSheet by remember { mutableStateOf(false) }
+                var showSettingsSheet by remember { mutableStateOf(false) }
+                var showPrivacyDialog by remember { mutableStateOf(false) }
+                var editingField by remember { mutableStateOf<Pair<String, String>?>(null) }
 
-        fieldsContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply { addView(fieldsContainer) }
-        root.addView(scroll, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            0,
-            1f,
-        ))
+                fun notify(message: String) {
+                    uiScope.launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        snackbarHostState.showSnackbar(
+                            message = message,
+                            duration = SnackbarDuration.Short,
+                        )
+                    }
+                }
 
-        setContentView(root)
-    }
+                Scaffold(
+                    snackbarHost = { SnackbarHost(snackbarHostState) },
+                    topBar = {
+                        ScannerTopBar(
+                            showBack = viewModel.uiState !is ScannerUiState.Home,
+                            onBack = { viewModel.resetToHome() },
+                            onOfflineClick = { showPrivacyDialog = true },
+                            onSettingsClick = { showSettingsSheet = true },
+                        )
+                    },
+                ) { innerPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(innerPadding),
+                    ) {
+                        when (val s = viewModel.uiState) {
+                            is ScannerUiState.Home -> {
+                                ScanHomeScreen(
+                                    hasCameraPermission = hasCameraPermission,
+                                    isCapturing = isCapturing,
+                                    cameraController = cameraController,
+                                    resolvedProfile = resolvedProfile,
+                                    showDemoButton = BuildConfig.DEBUG,
+                                    onRequestCameraPermission = {
+                                        requestCameraLauncher.launch(Manifest.permission.CAMERA)
+                                    },
+                                    onPhotoCaptured = { bytes ->
+                                        isCapturing = false
+                                        viewModel.recognizeBytes(bytes)
+                                    },
+                                    onCameraError = { err ->
+                                        isCapturing = false
+                                        notify(err)
+                                    },
+                                    onPickGallery = {
+                                        pickImageLauncher.launch(arrayOf("image/*"))
+                                    },
+                                    onOpenDemoSheet = { showDemoSheet = true },
+                                    onOpenSettings = { showSettingsSheet = true },
+                                )
+                            }
 
-    private fun recognizeUri(uri: Uri) {
-        statusView.text = "Инициализация и распознавание..."
-        fieldsContainer.removeAllViews()
-        val wantXnnpack = cbXnnpack.isChecked
-        val wantPageReg = cbPageReg.isChecked
+                            is ScannerUiState.Processing -> {
+                                ProcessingScreen(
+                                    state = s,
+                                    onCancel = { viewModel.resetToHome() },
+                                )
+                            }
 
-        lifecycleScope.launch {
-            val resultText = withContext(Dispatchers.Default) {
-                runCatching {
-                    val tTotal0 = System.nanoTime()
-                    NativeLibraries.load()
-                    val setup = AndroidAssetsSetup.prepare(applicationContext, useMmap = true)
-                    val memBefore = MemorySnapshot.capture()
+                            is ScannerUiState.Result -> {
+                                ResultScreen(
+                                    data = s.data,
+                                    showDiagnostics = viewModel.showDiagnostics,
+                                    onCopyText = { label, text ->
+                                        copySensitive(label, text)
+                                        notify("Скопировано: $label")
+                                    },
+                                    onEditField = { key, currentVal ->
+                                        editingField = key to currentVal
+                                    },
+                                    onShareAll = { text -> shareText(text) },
+                                    onNewScan = { viewModel.resetToHome() },
+                                )
+                            }
 
-                    val desiredKey = "xnn=$wantXnnpack|pr=$wantPageReg"
-                    val rec = if (recognizer != null && recognizerKey == desiredKey) {
-                        recognizer!!
-                    } else {
-                        recognizer?.close()
-                        AndroidRuntimeConfig.resetMetrics()
-                        AndroidRuntimeConfig.xnnpackMode =
-                            if (wantXnnpack) XnnpackMode.DETECTORS_ONLY else XnnpackMode.OFF
-                        AndroidRuntimeConfig.disableCpuMemArena = true
-                        Recognizer(
-                            device = Device.CPU,
-                            intraOpThreads = 2,
-                            ocrTier = OcrTier.ACCURATE,
-                            detectDocuments = true,
-                            sessionPolicy = SessionPolicy.STAGED,
-                            enablePageRegistration = wantPageReg,
-                            sequentialQuality = true,
-                        ).also {
-                            recognizer = it
-                            recognizerKey = desiredKey
+                            is ScannerUiState.Unrecognized -> {
+                                UnrecognizedScreen(
+                                    state = s,
+                                    onRetry = { viewModel.resetToHome() },
+                                    onPickGallery = {
+                                        pickImageLauncher.launch(arrayOf("image/*"))
+                                    },
+                                )
+                            }
                         }
                     }
 
-                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: error("Не удалось прочитать файл")
-                    val img = Io.decodeRgb(bytes)
-                    bytes.fill(0)
-                    try {
-                        val tRun0 = System.nanoTime()
-                        rec.run(img, RunOptions(imgSize = 1500, docconf = 0.5, wipeImages = true)).use { res ->
-                            val runMs = (System.nanoTime() - tRun0) / 1e6
-                            val totalMs = (System.nanoTime() - tTotal0) / 1e6
-                            val memAfter = MemorySnapshot.capture()
-                            val fields = res.ocr.entries.map { it.key to it.value }
-                            Triple(
-                                String.format(
-                                    Locale.US,
-                                    "Тип: %s (conf=%.2f, ang=%d) | run=%.0f ms (total=%.0f ms)\n" +
-                                        "PSS: %.1f -> %.1f MB (native=%.1f MB) | disk=%.2f MB (mmap)",
-                                    res.docType,
-                                    res.docConfidence,
-                                    res.angle,
-                                    runMs,
-                                    totalMs,
-                                    memBefore.totalPssMb,
-                                    memAfter.totalPssMb,
-                                    memAfter.nativePssMb,
-                                    setup.extractedBytes / (1024.0 * 1024.0),
-                                ),
-                                fields,
-                                null as Throwable?,
+                    if (showDemoSheet) {
+                        DemoPickerSheet(
+                            onSelect = { demo -> viewModel.recognizeDemoAsset(demo.assetPath) },
+                            onDismiss = { showDemoSheet = false },
+                        )
+                    }
+
+                    if (showSettingsSheet) {
+                        SettingsSheet(
+                            selectedProfile = viewModel.selectedProfile,
+                            resolvedProfile = resolvedProfile,
+                            showDiagnostics = viewModel.showDiagnostics,
+                            onSelectProfile = { profile -> viewModel.selectedProfile = profile },
+                            onToggleDiagnostics = { enabled -> viewModel.showDiagnostics = enabled },
+                            onDismiss = { showSettingsSheet = false },
+                        )
+                    }
+
+                    if (showPrivacyDialog) {
+                        PrivacyInfoDialog(onDismiss = { showPrivacyDialog = false })
+                    }
+
+                    editingField?.let { (key, initialVal) ->
+                        val resultState = viewModel.uiState as? ScannerUiState.Result
+                        if (resultState != null) {
+                            EditFieldDialog(
+                                label = DocFormatting.fieldLabel(key, resultState.data.docType),
+                                initialValue = initialVal,
+                                onSave = { updated ->
+                                    viewModel.updateField(key, updated)
+                                    editingField = null
+                                    notify("Поле обновлено")
+                                },
+                                onDismiss = { editingField = null },
                             )
+                        } else {
+                            editingField = null
                         }
-                    } finally {
-                        img.zeroAndClose()
                     }
-                }.getOrElse { err ->
-                    Triple("Ошибка: ${err.message}", emptyList(), err)
                 }
             }
+        }
 
-            statusView.text = resultText.first
-            val fields = resultText.second
-            lastOcrText = fields.joinToString("\n") { "${it.first}: ${it.second}" }
-            fieldsContainer.removeAllViews()
-            for ((k, v) in fields) {
-                val row = LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    setPadding(0, 8, 0, 8)
-                }
-                val tv = TextView(this@MainActivity).apply {
-                    text = "$k:\n$v"
-                    textSize = 14f
-                }
-                val btnCopy = Button(this@MainActivity).apply {
-                    text = "Копировать"
-                    setOnClickListener { copySensitive(k, v) }
-                }
-                row.addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                row.addView(btnCopy)
-                fieldsContainer.addView(row)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if (BuildConfig.DEBUG) {
+            val demoAsset = intent.getStringExtra(EXTRA_DEMO_ASSET)
+            if (!demoAsset.isNullOrBlank()) {
+                viewModel.recognizeDemoAsset(demoAsset)
+                return
+            }
+        }
+        if (intent.action == Intent.ACTION_SEND && intent.type?.startsWith("image/") == true) {
+            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                @Suppress("DEPRECATION")
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (uri != null) {
+                viewModel.recognizeUri(uri)
             }
         }
     }
 
-    private fun copySensitive(label: String, value: String) {
+    private fun copySensitive(label: String, text: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val clip = ClipData.newPlainText(label, value)
+        val clip = ClipData.newPlainText(label, text)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras = PersistableBundle().apply {
                 putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
             }
         }
         cm.setPrimaryClip(clip)
-        Toast.makeText(this, "Скопировано: $label", Toast.LENGTH_SHORT).show()
     }
 
-    override fun onDestroy() {
-        recognizer?.close()
-        recognizer = null
-        super.onDestroy()
+    private fun shareText(text: String) {
+        if (text.isBlank()) return
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, text)
+        }
+        startActivity(Intent.createChooser(shareIntent, "Отправить данные документа"))
+    }
+
+    companion object {
+        const val EXTRA_DEMO_ASSET = "rdocs_demo_asset"
+        const val EXTRA_ALLOW_CAPTURE = "rdocs_allow_capture"
     }
 }
