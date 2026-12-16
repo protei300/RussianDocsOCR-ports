@@ -6,18 +6,12 @@ plugins {
 val generatedDocprocSrcDir = file("build/generated/docprocSources")
 
 val syncDocprocSources by tasks.registering(Sync::class) {
-    inputs.property("androidIcuFix", "strip-U-v1")
     from("../../java/docproc/src/main/kotlin") {
         exclude(
             "net/russiandocs/docproc/NativeLibraries.kt",
             "net/russiandocs/docproc/config/ModelPaths.kt",
             "net/russiandocs/docproc/inference/Session.kt",
-            "net/russiandocs/docproc/pipeline/Recognizer.kt",
         )
-        // Android ICU regex enables Unicode character classes by default and rejects JVM's (?U) flag.
-        filesMatching("**/StsMarks.kt") {
-            filter { line -> line.replace("(?U)", "") }
-        }
     }
     into(generatedDocprocSrcDir)
 }

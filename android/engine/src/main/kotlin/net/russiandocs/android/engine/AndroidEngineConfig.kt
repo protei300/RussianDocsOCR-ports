@@ -13,16 +13,7 @@ public enum class XnnpackMode {
     ALL,
 }
 
-public enum class SessionPolicy {
-    /** Load all base-profile sessions up front on Recognizer construction. */
-    EAGER_BASE,
-
-    /** Create each session on first use and keep it pinned in memory. */
-    LAZY_PINNED,
-
-    /** Create heavy detector sessions on demand and close them right after their stage finishes. */
-    STAGED,
-}
+public typealias SessionPolicy = net.russiandocs.docproc.pipeline.SessionPolicy
 
 public data class SessionCreateMetric(
     val modelKey: String,

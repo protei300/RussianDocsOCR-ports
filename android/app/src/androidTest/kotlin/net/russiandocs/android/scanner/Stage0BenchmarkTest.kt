@@ -273,7 +273,7 @@ class Stage0BenchmarkTest {
                     if (peakPssBits.compareAndSet(prevBits, java.lang.Double.doubleToRawLongBits(cur))) break
                 }
                 try {
-                    Thread.sleep(50)
+                    Thread.sleep(250)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -399,6 +399,43 @@ class Stage0BenchmarkTest {
                 assertEquals("786-093", st.fields["code"])
                 assertEquals("ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ", st.fields["issuer_line"])
                 assertEquals("ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76", st.fields["addr_line"])
+            }
+        }
+    }
+
+    @Test
+    fun test05_profilePassportStages() {
+        val appCtx = InstrumentationRegistry.getInstrumentation().targetContext
+        NativeLibraries.load()
+        AndroidAssetsSetup.prepare(appCtx, useMmap = true)
+        AndroidRuntimeConfig.resetMetrics()
+        AndroidRuntimeConfig.xnnpackMode = XnnpackMode.DETECTORS_ONLY
+        AndroidRuntimeConfig.disableCpuMemArena = true
+
+        Recognizer(
+            device = Device.CPU,
+            intraOpThreads = 2,
+            ocrTier = OcrTier.ACCURATE,
+            detectDocuments = true,
+            sessionPolicy = SessionPolicy.LAZY_PINNED,
+            enablePageRegistration = true,
+            sequentialQuality = true,
+        ).use { rec ->
+            for (runIdx in 1..2) {
+                decodeTestAssetRgb("conformance/material/INTPASSPORT_2011/synth_01_INTPASSPORT_2011.jpg").use { img ->
+                    val t0 = System.nanoTime()
+                    rec.run(img, RunOptions(imgSize = 1500, docconf = 0.5, wipeImages = true)).use { res ->
+                        val ms = (System.nanoTime() - t0) / 1e6
+                        val mem = MemorySnapshot.capture()
+                        Log.i(TAG, String.format(Locale.US, "PROFILE run#%d: total=%.0f ms docType=%s fields=%d PSS=%.1f MB", runIdx, ms, res.docType, res.ocr.size, mem.totalPssMb))
+                        for ((k, v) in res.timings) {
+                            Log.i(TAG, String.format(Locale.US, "  stage %-24s = %.3f s", k, v))
+                        }
+                    }
+                }
+            }
+            for (m in AndroidRuntimeConfig.createMetrics) {
+                Log.i(TAG, String.format(Locale.US, "  session %-22s src=%-4s xnn=%s create=%.1f ms firstRun=%.1f ms", m.modelKey, m.source, m.xnnpack, m.createMs, AndroidRuntimeConfig.firstRunMs[m.modelKey] ?: -1.0))
             }
         }
     }

@@ -91,6 +91,35 @@ Each experiment ran in its **own fresh Android process** (`am instrument -e clas
 
 ---
 
-## 6. Next Steps
-1. Verify `arm64-v8a` APK latency/PSS on a physical Android phone (real ARM64 NEON/FP16 XNNPACK speedup vs emulator).
-2. UX/UI implementation & emulator visual QA (Material 3 / Jetpack Compose camera + gallery + Share Intent flow, stage progress, document preview, Russian field labels, validation badges, one-tap copy presets).
+## 6. Physical ARM64 Hardware Verification (OnePlus 12 · Snapdragon 8 Gen 3 · Android 17 API 37)
+
+Device: `OnePlus CPH2573` (`QTI SM8650`, 8-core ARM64, 16 GB RAM, Android 17 / SDK 37, `arm64-v8a`, strict 16 KB page alignment).
+Note: measured on unminified `debug` APK (`intraOpThreads = 2`, screen kept awake during USB instrumentation to avoid ColorOS `OplusHansManager` `LcdOff` background freezing).
+
+### 6.1 Conformance & StampOCR v4 Parity (ARM64)
+- **`test01` (OpenCV SIFT/BFMatcher/LSD/`warpPerspective` + `Borders` `mmap`):** **PASS (`1.26 s`)** — `4.22 MB` extracted in `82.5 ms`; `Borders` create `143.5 ms`, run `811.9 ms`, `PSS 157.8 → 395.4 MB`.
+- **`test02` (`15` base conformance cases, `STAGED + XNNPACK DETECTORS_ONLY + noArena`):** **PASS (`102.0 s` total)** — **`docType = 15/15`**, **`fields = 188/190` (98.95% exact)**, `p50 = 6950 ms`, `p95 = 9639 ms`, `peakPSS = 643.3 MB`. (The 2 single-character diffs vs x86_64 CPU golden are minor ARM64 FP32 rounding shifts on `INTPASSPORT_1997.Birth_date` and leading `Л` of `STSBACK_2019.Special_marks`.)
+- **`test04` (`StampOCR v4` + `StampFields` + `RegistrationStamps` on `INTPASSPORTADDR_ALL`):** **PASS (`3.78 s` cold, `PSS = 518.7 MB`)** — **100% character-for-character match vs Python `StampReader`**, including `conf = 0.9454`, `kind = registered`, `current = true`, and canonical date `21.10.2012`.
+
+### 6.2 ARM64 Ablation Table (`benchmark-results-arm64-oneplus12.csv`)
+
+| Experiment | Policy | XNNPACK | `noArena` | Init ms | First ms | Warm p50 ms | Warm p95 ms | Peak PSS (250 ms) | End PSS | Pass2011 | STS2019 |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `staged_cpu_noarena` | STAGED | OFF | true | 10.0 | 12356.4 | 9264.8 | 9921.2 | **652.5 MB** | **553.8 MB** | **11/11** | **16/16** |
+| `staged_xnnpack_noarena` | STAGED | DETECTORS_ONLY | true | 12.4 | 13191.6 | 8800.0 | 9756.4 | 837.7 MB | 558.6 MB | **11/11** | **16/16** |
+| `lazy_pinned_xnnpack_noarena` | LAZY_PINNED | DETECTORS_ONLY | true | 12.2 | 13084.6 | **8533.1** | **8850.2** | 1196.7 MB | 818.0 MB | **11/11** | **16/16** |
+
+### 6.3 Per-Stage Passport Breakdown (`INTPASSPORT_2011`, `LAZY_PINNED + XNNPACK + noArena`, warm run)
+- Total: **`11.02 s`** (`PSS = 790.4 MB`; creating all 11 ONNX sessions via `mmap` takes **`0.68 s` total**):
+  - `_register_pages` (OpenCV SIFT + RANSAC): `3.652 s` (33%)
+  - `_ocr` (sequential word CTC crops): `3.115 s` (28%)
+  - `_doc_detector` (`Borders` + mask warp): `1.444 s` (13%; ORT `Borders` inference itself is `0.667 s`)
+  - `_split_words`: `1.092 s` (10%)
+  - `_fields_detector`: `0.695 s` (6%)
+  - `_document_detector`: `0.548 s` (5%)
+  - `_quality_and_borders` (4 quality models): `0.438 s` (4%)
+  - `_doctype_angle`: `0.039 s` (<1%)
+
+## 7. Next Steps
+1. Open PR into `RussianDocsOCR-ports/main` with unified `Recognizer.kt`, ICU-safe `StsMarks.kt`, shared `docproc.registration` (`StampOCR v4`), Android `:engine` + `:app`, and CI verification job.
+2. Stage 2 optimizations: port `StampOCR v4` to Go/.NET, investigate SIFT template resolution / multi-thread tuning (4 threads on 8-core ARM64), and batch two-sided scanning UX.

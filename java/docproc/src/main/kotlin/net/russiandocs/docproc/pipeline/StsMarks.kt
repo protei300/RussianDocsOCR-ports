@@ -149,32 +149,39 @@ public object StsMarks {
         return reported
     }
 
-    private val NUMBER = Regex("(?U)№\\s*([0-9A-ZА-ЯЁ][0-9A-ZА-ЯЁ/\\-]*)")
+    // Explicit Unicode word-char class and boundaries: equivalent to JVM's (?U)\w / \b,
+    // while also compiling on Android's ICU regex engine (which rejects the inline (?U) flag).
+    private const val W = "[\\p{L}\\p{N}_]"
+    private const val NON_W = "[^\\p{L}\\p{N}_]"
+    private const val WB_L = "(?<!$W)"
+    private const val WB_R = "(?!$W)"
+
+    private val NUMBER = Regex("№\\s*([0-9A-ZА-ЯЁ][0-9A-ZА-ЯЁ/\\-]*)")
 
     /**
      * «ДОГ ЛИЗ АХ ЭЛ/УЛН-123/ДЛ», «ПО ДОГ ЛИЗИНГА 12/34-СКТ»: the number is the first token with a digit after
      * the abbreviated «договор лизинга», within three tokens.
      */
-    private val ABBR_NUMBER = Regex("(?U)\\bДОГ\\w*\\.?\\s+(?:ЛИЗ\\w*\\.?\\s+)?((?:\\S+\\s+){0,2}?\\S*\\d\\S*)")
+    private val ABBR_NUMBER = Regex("${WB_L}ДОГ${W}*\\.?\\s+(?:ЛИЗ${W}*\\.?\\s+)?((?:\\S+\\s+){0,2}?\\S*\\d\\S*)")
     private const val DATE_PATTERN = "(\\d{1,2}[.,]\\d{1,2}[.,]\\d{4})"
-    private val DATE = Regex("(?U)$DATE_PATTERN")
+    private val DATE = Regex(DATE_PATTERN)
 
     /** The 2010 edition: «<nn> <nnnn> Л.Д <дата>». */
-    private val SHORT_LEASE = Regex("(?U)\\bЛ\\s*\\.\\s*Д\\b")
+    private val SHORT_LEASE = Regex("${WB_L}Л\\s*\\.\\s*Д${WB_R}")
 
     /** «по договору лизинга». */
-    private val LEASE_CONTRACT = Regex("(?U)\\bПО\\s+ДЛ\\b")
-    private val UNTIL = Regex("(?U)\\bЛИЗИНГ\\w*\\s+(?:ДЕЙСТВ\\w*\\s+)?ДО\\W{0,2}$DATE_PATTERN")
-    private val FROM_DATE = Regex("(?U)\\bОТ\\s+$DATE_PATTERN")
+    private val LEASE_CONTRACT = Regex("${WB_L}ПО\\s+ДЛ${WB_R}")
+    private val UNTIL = Regex("${WB_L}ЛИЗИНГ${W}*\\s+(?:ДЕЙСТВ${W}*\\s+)?ДО${NON_W}{0,2}$DATE_PATTERN")
+    private val FROM_DATE = Regex("${WB_L}ОТ\\s+$DATE_PATTERN")
 
     /**
      * What follows the lessor's name on real marks: the contract, the lessee, the registration term, the
      * validity, the next mark (engine power ...).
      */
-    private val LESSOR_END = Regex("(?U)[.,;(]|№|\\bДОГ\\w*|\\bПО\\s+ДЛ\\b|ЛИЗИНГОПОЛУЧАТЕЛЬ|\\bВРЕМ\\w*" +
-        "|\\bДЕЙСТВ\\w*|\\bМОЩНОСТ\\w*|\\bСРОК\\w*|\\bДО\\b")
+    private val LESSOR_END = Regex("[.,;(]|№|${WB_L}ДОГ${W}*|${WB_L}ПО\\s+ДЛ${WB_R}|ЛИЗИНГОПОЛУЧАТЕЛЬ|${WB_L}ВРЕМ${W}*" +
+        "|${WB_L}ДЕЙСТВ${W}*|${WB_L}МОЩНОСТ${W}*|${WB_L}СРОК${W}*|${WB_L}ДО${WB_R}")
 
-    private val WHITESPACE = Regex("(?U)\\s+")
+    private val WHITESPACE = Regex("\\s+")
 
     private fun normal(dateText: String?): String? =
         if (dateText == null) null else Dates.toDdMmYyyy(dateText.replace(',', '.'))
