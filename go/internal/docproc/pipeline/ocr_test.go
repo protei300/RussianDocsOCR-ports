@@ -39,13 +39,17 @@ func TestJoinFieldDetectsDateBySubstring(t *testing.T) {
 	}
 }
 
-// A single pass of "  " -> " ", matching Python's str.replace. THREE spaces leave one
-// behind in both implementations; collapsing fully would produce a different string.
-func TestJoinFieldCollapsesDoubleSpacesInOnePassOnly(t *testing.T) {
+// Runs of whitespace are collapsed to a single space and trimmed, matching Python's
+// re.sub(r'\s+', ' ', ...).strip().
+func TestJoinFieldCollapsesWhitespaceRuns(t *testing.T) {
 	got := joinField(map[string]string{}, "Last_name_ru", "DL", []string{"A", "", "", "B"})
-	// "A" + " " + "" + " " + "" + " " + "B" == "A   B"; one pass removes one pair.
-	if got != "A  B" {
-		t.Fatalf("got %q, want %q -- a single replace pass, not a full collapse", got, "A  B")
+	if got != "A B" {
+		t.Fatalf("got %q, want %q", got, "A B")
+	}
+	got = joinField(map[string]string{}, "Issue_organization_ru", "INTPASSPORT",
+		[]string{"  УМВД   РОССИИ ", " ПО   ТОМСКОЙ  "})
+	if got != "УМВД РОССИИ ПО ТОМСКОЙ" {
+		t.Fatalf("got %q, want %q", got, "УМВД РОССИИ ПО ТОМСКОЙ")
 	}
 }
 

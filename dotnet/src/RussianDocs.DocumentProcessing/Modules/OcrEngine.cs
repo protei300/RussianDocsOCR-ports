@@ -99,6 +99,12 @@ public sealed class OcrEngine : IOcrReader, IDisposable
     /// <summary>The model's full alphabet, as code-point strings (class index = alphabet index + 1).</summary>
     public IReadOnlyList<string> Alphabet => _decoder.Alphabet;
 
+    /// <summary>
+    /// True when the loaded OCR model has <c>' '</c> in its alphabet (line-level Cyrillic <c>accurate</c>
+    /// v3.1+); <c>fast</c> and older models remain word-level without space.
+    /// </summary>
+    public bool SupportsSpace => _decoder.SupportsSpace;
+
     /// <summary>Runs the OCR model on one word crop and returns raw softmax probabilities.</summary>
     public NdArray PredictProbs(Image word)
     {
@@ -107,8 +113,17 @@ public sealed class OcrEngine : IOcrReader, IDisposable
         return raw[0];
     }
 
-    /// <summary>Decodes one word crop.</summary>
-    public string Predict(Image word) => _decoder.Decode(PredictProbs(word));
+    /// <summary>
+    /// Decodes one word crop with space suppressed (<c>allowSpace = false</c>) for backwards-compatible
+    /// single-word reading.
+    /// </summary>
+    public string Predict(Image word) => Predict(word, allowSpace: false);
+
+    /// <summary>
+    /// Decodes one word or whole-line crop. Pass <paramref name="allowSpace"/> = <c>true</c> when reading
+    /// a whole multi-word line with a space-capable model.
+    /// </summary>
+    public string Predict(Image word, bool allowSpace) => _decoder.Decode(PredictProbs(word), allowSpace);
 
     /// <summary>
     /// The per-field text corrections.

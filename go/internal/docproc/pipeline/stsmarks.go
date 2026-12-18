@@ -384,7 +384,12 @@ func glueTorn(fw FieldWords, words []string, opts OcrOptions) []string {
 	lines := make([][]string, 0, len(fw.Lines))
 	start := 0
 	for _, n := range fw.Lines {
-		lines = append(lines, words[start:start+n])
+		chunk := words[start : start+n]
+		var line []string
+		for _, item := range chunk {
+			line = append(line, strings.Fields(item)...)
+		}
+		lines = append(lines, line)
 		start += n
 	}
 	return GlueTornWords(lines)

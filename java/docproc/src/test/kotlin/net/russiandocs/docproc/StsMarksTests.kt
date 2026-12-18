@@ -123,6 +123,21 @@ class StsMarksTests {
         assertTrue(OcrOptions().glueTorn.isEmpty())
     }
 
+    @Test
+    fun thePipelineGluesTornWordAcrossWholeLines() {
+        val sts = OcrOptions.forDocType("STSBACK_2019")
+        val got = Ocr.glueTorn(
+            "Special_marks",
+            mutableListOf("ЛИЗИНГОДАТЕЛЬ ООО ЭЛЕМЕНТ ЛИЗИН", "Г ПО ДОГОВОРУ ЛИЗИНГА"),
+            listOf(1, 1),
+            sts,
+        )
+        assertEquals(
+            listOf("ЛИЗИНГОДАТЕЛЬ", "ООО", "ЭЛЕМЕНТ", "ЛИЗИНГ", "ПО", "ДОГОВОРУ", "ЛИЗИНГА"),
+            got,
+        )
+    }
+
     private class Recorder : StageSink {
         val stages = LinkedHashMap<String, JsonElement>()
         override fun emit(stage: String, payload: JsonElement) {

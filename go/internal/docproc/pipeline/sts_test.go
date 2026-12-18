@@ -399,6 +399,21 @@ func TestThePipelineGluesOnlyTheFieldsTheOptionsName(t *testing.T) {
 	}
 }
 
+// Whole-line Cyrillic OCR returns 1 space-separated string per line (Lines=[1, 1]);
+// glueTorn splits each line on whitespace so a torn word across lines still glues.
+func TestPipelineGluesTornWordAcrossWholeLines(t *testing.T) {
+	o := optionsSTS()
+	marks := FieldWords{Label: "Special_marks", Lines: []int{1, 1}}
+	got := glueTorn(marks, []string{
+		"ЛИЗИНГОДАТЕЛЬ ООО ЭЛЕМЕНТ ЛИЗИН",
+		"Г ПО ДОГОВОРУ ЛИЗИНГА",
+	}, o)
+	want := []string{"ЛИЗИНГОДАТЕЛЬ", "ООО", "ЭЛЕМЕНТ", "ЛИЗИНГ", "ПО", "ДОГОВОРУ", "ЛИЗИНГА"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
 func TestOnlyTheFlagReachesTheResults(t *testing.T) {
 	rec := ParseLeasing("ПО ДЛ №АЛ1/01-26 ОТ 12.03.2024 ЛИЗИНГОДАТЕЛЬ АО ВТБ ЛИЗИНГ")
 	if got := reportedLeasing(rec); !reflect.DeepEqual(got, map[string]any{"leasing": true}) {

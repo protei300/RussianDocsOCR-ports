@@ -114,7 +114,7 @@ public object AndroidAssetsSetup {
         val t0 = System.nanoTime()
         val folderName = if (useMmap) "rdocs_mmap" else "rdocs_file"
         val targetRoot = File(context.filesDir, folderName)
-        val marker = File(targetRoot, ".prepared_v17_${if (useMmap) "mmap" else "file"}")
+        val marker = File(targetRoot, ".prepared_v18_${if (useMmap) "mmap" else "file"}")
 
         var bytesWritten = 0L
         if (forceExtract || !marker.isFile) {

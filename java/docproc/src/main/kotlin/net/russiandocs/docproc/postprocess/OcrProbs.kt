@@ -37,6 +37,12 @@ public class OcrProbs(
         out
     }
 
+    private val spaceIndex: Int = this.alphabet.indexOf(" ").let { if (it >= 0) it + 1 else -1 }
+
+    /** True when the model's alphabet includes `' '` (line-level space-capable OCR). */
+    public val supportsSpace: Boolean
+        get() = spaceIndex > 0
+
     private val allowed: MutableSet<Int>?
     private val disallowed: MutableSet<Int>?
 
@@ -48,10 +54,14 @@ public class OcrProbs(
             // **Class index is alphabet index PLUS ONE**, because class 0 is the blank. Getting this off by
             // one shifts every decoded character by one position in the alphabet, which produces
             // readable-looking nonsense rather than an error.
+            //
+            // Space (when present in the model alphabet, e.g. line-level Cyrillic v3.1+) is a separator like
+            // CTC blank, never a diacritic to substitute with a letter. Keep it out of `disallowed`; per-call
+            // suppression treats its column as -inf before argmax.
             allowed = HashSet()
             disallowed = HashSet()
             for (i in this.alphabet.indices) {
-                if (this.alphabet[i] in allowedChars) {
+                if (this.alphabet[i] in allowedChars || (spaceIndex > 0 && i + 1 == spaceIndex)) {
                     allowed.add(i + 1)
                 } else {
                     disallowed.add(i + 1)
@@ -62,8 +72,14 @@ public class OcrProbs(
 
     override fun apply(output: NdArray, context: Context): ModelResult = TextResult(decode(output))
 
-    /** Greedy decode: argmax per timestep, mask, then collapse repeats and blanks. */
-    public fun decode(output: NdArray): String {
+    /**
+     * Greedy decode: argmax per timestep, mask, then collapse repeats and blanks.
+     *
+     * When [allowSpace] is false and the model alphabet contains `' '`, the space column is suppressed
+     * BEFORE argmax (treated as `-Infinity`) so CTC blank or a real letter wins instead of triggering
+     * diacritic substitution.
+     */
+    public fun decode(output: NdArray, allowSpace: Boolean = true): String {
         val data = output.asFloat32()
         var shape = output.shape
         if (shape.size == 3) {
@@ -79,12 +95,29 @@ public class OcrProbs(
             "postprocess: $classes classes exceeds alphabet of ${alphabet.size} plus blank"
         }
 
+        val suppressSpace = !allowSpace && spaceIndex > 0
         val indices = IntArray(steps)
         val masking = !disallowed.isNullOrEmpty()
 
         for (t in 0 until steps) {
             val base = t * classes
-            val best = Ops.argmaxRow(data, base, classes)
+            val best = if (suppressSpace) {
+                var bestIdx = -1
+                var bestVal = Float.NEGATIVE_INFINITY
+                for (c in 0 until classes) {
+                    if (c == spaceIndex) {
+                        continue
+                    }
+                    val v = data[base + c]
+                    if (bestIdx < 0 || v > bestVal) {
+                        bestIdx = c
+                        bestVal = v
+                    }
+                }
+                if (bestIdx >= 0) bestIdx else 0
+            } else {
+                Ops.argmaxRow(data, base, classes)
+            }
 
             if (!masking || best == blankIndex || allowed!!.contains(best)) {
                 indices[t] = best
@@ -98,7 +131,7 @@ public class OcrProbs(
             var bestAllowed = -1
             var bestScore = Float.NEGATIVE_INFINITY
             for (c in 0 until classes) {
-                if (c == blankIndex || disallowed!!.contains(c)) {
+                if (c == blankIndex || disallowed!!.contains(c) || (suppressSpace && c == spaceIndex)) {
                     continue
                 }
                 if (data[base + c] > bestScore) {

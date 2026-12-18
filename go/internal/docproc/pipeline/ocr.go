@@ -268,7 +268,7 @@ func OcrFields(fields []FieldWords, docType, year string, opts OcrOptions,
 				words = append(words, lat.FixErrors(fw.Label, text))
 
 			case byYear == "cyr" || (docType == "SNILS" && i%2 == 1) || contains(opts.RuFields, fw.Label):
-				text, err := cyr.Predict(patch)
+				text, err := cyr.PredictWithSpace(patch, fw.WholeLine)
 				if err != nil {
 					return nil, err
 				}
@@ -396,10 +396,8 @@ func joinField(joined map[string]string, label, docType string, words []string) 
 		}
 	}
 
-	// A SINGLE pass of "  " -> " ", not a loop and not a regex: Python's str.replace is
-	// one pass too, so three consecutive spaces leave one behind in both. Collapsing
-	// fully here would produce a different string.
-	value = strings.TrimSpace(strings.ReplaceAll(value, "  ", " "))
+	// Collapse runs of whitespace and trim (matches Python's re.sub(r'\s+', ' ', ...).strip()).
+	value = strings.Join(strings.Fields(value), " ")
 	joined[label] = value
 	return value
 }

@@ -25,7 +25,8 @@ public static class Ocr
     /// the engine of a field whose alphabet follows the form edition (<see cref="OcrOptions.EngineByYear"/>).
     /// </param>
     public static List<FieldText> Run(List<FieldWords> fields, string docType, OcrOptions options,
-        OcrEngine cyrillic, OcrEngine latin, MrzZone? zone = null, string? year = null)
+        OcrEngine cyrillic, OcrEngine latin, MrzZone? zone = null, string? year = null,
+        IReadOnlySet<string>? wholeLineFields = null)
     {
         var output = new List<FieldText>(fields.Count);
 
@@ -34,6 +35,7 @@ public static class Ocr
             var words = new List<string>();
             // Per field, not per word: the year decides, not the word (_engine_by_year).
             string? byYear = options.EngineForYear(fw.Label, year);
+            bool allowCyrSpace = wholeLineFields is not null && wholeLineFields.Contains(fw.Label);
             for (int i = 0; i < fw.Patches.Count; i++)
             {
                 Image patch = fw.Patches[i];
@@ -54,7 +56,7 @@ public static class Ocr
                 else if (byYear == "cyr" || (docType == "SNILS" && i % 2 == 1)
                     || Array.IndexOf(options.RuFields, fw.Label) >= 0)
                 {
-                    words.Add(cyrillic.FixErrors(fw.Label, cyrillic.Predict(patch)));
+                    words.Add(cyrillic.FixErrors(fw.Label, cyrillic.Predict(patch, allowCyrSpace)));
                 }
                 else if (fw.Label.Contains("date", StringComparison.OrdinalIgnoreCase))
                 {
@@ -126,7 +128,8 @@ public static class Ocr
     /// Glues the words a line break tore apart (<see cref="StsMarks.GlueTornWords"/>), for the fields
     /// the options name. Port of <c>Pipeline._glue_torn</c>. The words come flat; the per-detection word
     /// counts recorded by the split (<see cref="FieldWords.LineWordCounts"/>) cut them back into lines,
-    /// and counts that do not add up to the words leave them alone.
+    /// and counts that do not add up to the words leave them alone. Lines read whole (one patch returning
+    /// space-separated text) are split on whitespace so line-boundary torn pieces («ЛИЗИН» + «Г») still meet.
     /// </summary>
     public static List<string> GlueTorn(string label, IReadOnlyList<int> lineWordCounts, OcrOptions options,
         List<string> words)
@@ -143,7 +146,12 @@ public static class Ocr
         int start = 0;
         foreach (int n in lineWordCounts)
         {
-            lines.Add(words.GetRange(start, n));
+            var lineWords = new List<string>();
+            for (int k = 0; k < n; k++)
+            {
+                lineWords.AddRange(words[start + k].Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            }
+            lines.Add(lineWords);
             start += n;
         }
         return StsMarks.GlueTornWords(lines);
@@ -202,7 +210,7 @@ public static class Ocr
                 : string.Join(" ", words);
         }
 
-        value = value.Replace("  ", " ").Trim();
+        value = Whitespace.Replace(value, " ").Trim();
         joined[label] = value;
         return value;
     }
