@@ -146,6 +146,8 @@ public object Ocr {
         mrzZone: MrzZone? = null,
         /** The form year, the label suffix (`Pipeline._doc_year`); empty when the label has none. */
         docYear: String = "",
+        /** Pure-Cyrillic multi-word fields read whole with space emission enabled. */
+        wholeLineFields: Set<String> = emptySet(),
     ): List<FieldText> {
         val output = ArrayList<FieldText>(fields.size)
 
@@ -171,7 +173,12 @@ public object Ocr {
                 // The order of these branches is the reference's, and it matters — the parity rule is checked
                 // BEFORE the date rule, or SNILS months would be routed as dates.
                 if (byYear == "cyr" || (docType == "SNILS" && i % 2 == 1) || fw.label in options.ruFields) {
-                    words += cyrillic.fixErrors(fw.label, cyrillic.predict(patch))
+                    val raw = if (fw.label in wholeLineFields) {
+                        cyrillic.predict(patch, allowSpace = true)
+                    } else {
+                        cyrillic.predict(patch)
+                    }
+                    words += cyrillic.fixErrors(fw.label, raw)
                 } else if (fw.label.contains("date", ignoreCase = true)) {
                     words += latin.fixErrors(fw.label, latin.predict(patch))
                 } else if (fw.label in options.enFields) {
@@ -227,7 +234,9 @@ public object Ocr {
     /**
      * Glues the words a line break tore apart ([StsMarks.glueTornWords]), for the fields the options name.
      * `Pipeline._glue_torn`. The words come flat; the line lengths recorded by the splitter cut them back into
-     * lines. When those lengths do not add up to the words, the words are left alone.
+     * lines. Lines read whole (one patch returning space-separated text) are split on whitespace so
+     * line-boundary torn pieces («ЛИЗИН» + «Г») still meet. When those lengths do not add up to the words,
+     * the words are left alone.
      */
     internal fun glueTorn(
         label: String,
@@ -244,7 +253,14 @@ public object Ocr {
         val lines = ArrayList<List<String>>()
         var start = 0
         for (n in lineWordCounts) {
-            lines += words.subList(start, start + n).toList()
+            val line = ArrayList<String>()
+            for (item in words.subList(start, start + n)) {
+                val trimmed = item.trim()
+                if (trimmed.isNotEmpty()) {
+                    line.addAll(WHITESPACE.split(trimmed))
+                }
+            }
+            lines += line
             start += n
         }
         return StsMarks.glueTornWords(lines).toMutableList()
@@ -297,7 +313,7 @@ public object Ocr {
             }
         }
 
-        value = value.replace("  ", " ").trim()
+        value = WHITESPACE.replace(value, " ").trim()
         joined[label] = value
         return value
     }

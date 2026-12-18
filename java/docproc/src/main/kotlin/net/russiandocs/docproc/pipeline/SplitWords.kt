@@ -9,6 +9,7 @@ import net.russiandocs.docproc.tensors.Ops
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.imgproc.Imgproc
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -72,6 +73,11 @@ public class SplitResult(
      * where fields and words lie on the photo ([FieldQuads]). BORROWED, like [dateLines].
      */
     public val kept: List<KeptField> = emptyList(),
+    /**
+     * Pure-Cyrillic multi-word fields that skipped [WordsDetector] so a space-capable Cyrillic OCR engine
+     * can read each line whole (`Pipeline._whole_line_fields`).
+     */
+    public val wholeLineFields: Set<String> = emptySet(),
 )
 
 /** One detected field that is read, and the word boxes found on its patch (null — not split). */
@@ -104,6 +110,39 @@ public object SplitWords {
     }
 
     /**
+     * Pure-Cyrillic multi-word fields read whole by space-capable `OCRCyrillic` (with space), bypassing
+     * [WordsDetector]. Port of `FieldsStage._whole_line_ru_fields`.
+     *
+     * Exclusions by construction:
+     * - `SNILS`: word-index parity selects the engine per word.
+     * - `enFields` / mixed-script fields.
+     * - `Licence_number`: wide digit groups & BIRTHCERT Roman-series resolver.
+     * - `BIRTHCERT` date fields: dotted underline blanks & `RereadDates`.
+     */
+    public fun wholeLineRuFields(
+        options: OcrOptions,
+        docType: String,
+        cyrillicSupportsSpace: Boolean,
+    ): Set<String> {
+        if (!cyrillicSupportsSpace) {
+            return emptySet()
+        }
+        val dt = docType.uppercase(Locale.ROOT)
+        if (dt.startsWith("SNILS")) {
+            return emptySet()
+        }
+        val enSet = options.enFields.toSet()
+        val splitSet = options.neededSplit.toSet()
+        val elig = options.ruFields.asSequence()
+            .filter { it in splitSet && it !in enSet && it != "Licence_number" }
+            .toMutableSet()
+        if ("BIRTHCERT" in dt) {
+            elig.removeAll { it.lowercase(Locale.ROOT).contains("date") }
+        }
+        return elig
+    }
+
+    /**
      * Turns detected fields into per-field word crops. Port of `Pipeline._split_words`.
      *
      * Fields that are not OCR fields for this document type are dropped, duplicates of the must-be-unique
@@ -121,6 +160,21 @@ public object SplitWords {
         options: OcrOptions,
         words: WordsDetector,
         docType: String,
+        cyrillicSupportsSpace: Boolean = false,
+    ): SplitResult = run(fields, options, docType, cyrillicSupportsSpace) { patch ->
+        words.predictTransform(patch)
+    }
+
+    /**
+     * Same as [run], accepting a word-splitting function so unit tests can exercise whole-line routing
+     * and the gap guard without loading ONNX weights.
+     */
+    public fun run(
+        fields: List<Field>,
+        options: OcrOptions,
+        docType: String,
+        cyrillicSupportsSpace: Boolean = false,
+        splitLine: (Image) -> Pair<List<Box>, List<Image>>,
     ): SplitResult {
         val drop = duplicateFieldIndices(fields) + pairedDuplicateIndices(fields.map { it.box })
 
@@ -132,7 +186,11 @@ public object SplitWords {
         // order. A pure y-sort is safe because classes collect only their own boxes. `sortedBy` is stable,
         // which keeps two boxes sharing a centre in detection order — as Python's sort does.
         kept = kept.sortedBy { (fields[it].box.y1 + fields[it].box.y2) / 2 }
-        val splitIndices = kept.filter { options.needsSplit(fields[it].box.label) }
+        val wholeRu = wholeLineRuFields(options, docType, cyrillicSupportsSpace)
+        val splitIndices = kept.filter {
+            val label = fields[it].box.label
+            options.needsSplit(label) && label !in wholeRu
+        }
 
         // Splitting runs CONCURRENTLY across fields, one task each. Results are collected POSITIONALLY —
         // see Parallel for why that is correctness rather than style.
@@ -140,7 +198,7 @@ public object SplitWords {
         if (splitIndices.isNotEmpty()) {
             val results = try {
                 Parallel.run(splitIndices.map { i ->
-                    { words.predictTransform(fields[i].patch) }
+                    { splitLine(fields[i].patch) }
                 })
             } catch (e: Throwable) {
                 // Nothing to release here: Parallel.run rethrows the first failure after every task has
@@ -258,7 +316,7 @@ public object SplitWords {
                 position[label] = output.size
                 output += FieldWords(label, patches, mutableListOf(boxes), mutableListOf(patches.size))
             }
-            return SplitResult(output, fallback, noInk, dateLines, keptFields)
+            return SplitResult(output, fallback, noInk, dateLines, keptFields, wholeRu)
         } catch (e: Throwable) {
             closeAll(output)
             throw e

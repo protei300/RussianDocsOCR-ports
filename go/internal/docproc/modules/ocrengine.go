@@ -101,11 +101,45 @@ func newOcrEngine(root string, paths *config.ModelPaths, format string,
 
 func (e *OcrEngine) Close() error { return e.model.Close() }
 
-// Predict recognises one word patch.
+// SupportsSpace reports whether the loaded OCR model has ' ' in its alphabet
+// (line-level accurate v3.1+); fast remains word-level without space.
+func (e *OcrEngine) SupportsSpace() bool {
+	if e == nil || e.model == nil {
+		return false
+	}
+	ocrPost, ok := e.model.Postprocessor(0).(*postprocess.OcrProbs)
+	return ok && ocrPost.SupportsSpace()
+}
+
+// Predict recognises one word patch, suppressing space emission when the loaded
+// model supports spaces (backwards-compatible single-word reading).
 //
 // The decode (greedy CTC plus per-step alphabet masking) happens inside the model's
 // postprocessor, so this returns the finished string.
 func (e *OcrEngine) Predict(patch imaging.Image) (string, error) {
+	return e.PredictWithSpace(patch, false)
+}
+
+// PredictWithSpace recognises one word or whole-line patch.
+// Pass allowSpace=true for whole multi-word lines; allowSpace=false suppresses
+// the space column before argmax so single-word reads match legacy behaviour.
+func (e *OcrEngine) PredictWithSpace(patch imaging.Image, allowSpace bool) (string, error) {
+	if !allowSpace && e.SupportsSpace() {
+		raw, err := e.model.PredictRaw(patch)
+		if err != nil {
+			return "", err
+		}
+		if len(raw) != 1 {
+			return "", fmt.Errorf("modules: %s OCR returned %d raw outputs, want 1",
+				e.script, len(raw))
+		}
+		ocrPost, ok := e.model.Postprocessor(0).(*postprocess.OcrProbs)
+		if !ok {
+			return "", fmt.Errorf("modules: %s OCR postprocessor is %T, want *postprocess.OcrProbs",
+				e.script, e.model.Postprocessor(0))
+		}
+		return ocrPost.DecodeWithSpace(raw[0], false)
+	}
 	results, err := e.model.Predict(patch)
 	if err != nil {
 		return "", err

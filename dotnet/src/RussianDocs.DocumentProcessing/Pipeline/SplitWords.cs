@@ -80,6 +80,13 @@ public sealed class SplitOutcome
     /// were found at, in the field's own patch. What the quadrilaterals on the input image are built from.
     /// </summary>
     public required List<SplitDetection> Detections { get; init; }
+
+    /// <summary>
+    /// Pure-Cyrillic multi-word fields read whole by space-capable Cyrillic OCR (bypassing
+    /// <see cref="WordsDetector"/>). Passed to <see cref="Ocr.Run"/> so those fields decode with
+    /// <c>allowSpace = true</c>.
+    /// </summary>
+    public IReadOnlySet<string> WholeLineFields { get; init; } = new HashSet<string>(StringComparer.Ordinal);
 }
 
 /// <summary>
@@ -156,8 +163,59 @@ public static class SplitWords
     /// it with "SNILS", exactly as the OCR routing does.
     /// </para>
     /// </summary>
+    /// <summary>
+    /// Pure-Cyrillic multi-word fields read whole by <c>OCRCyrillic</c> (with space), bypassing
+    /// <see cref="WordsDetector"/>. Active only when the loaded Cyrillic engine has space in its
+    /// alphabet (<c>tier='accurate'</c> v3.1+; <c>tier='fast'</c> keeps <see cref="WordsDetector"/>).
+    /// Port of <c>FieldsStage._whole_line_ru_fields</c>.
+    ///
+    /// <para>
+    /// Exclusions by construction:
+    /// <list type="bullet">
+    /// <item>SNILS: word-index parity selects the engine per word.</item>
+    /// <item><see cref="OcrOptions.EnFields"/> / mixed-script fields.</item>
+    /// <item><c>Licence_number</c>: wide digit groups &amp; BIRTHCERT Roman-series resolver.</item>
+    /// <item>BIRTHCERT date fields: dotted underline blanks &amp; whole-line date re-read.</item>
+    /// </list>
+    /// </para>
+    /// </summary>
+    public static HashSet<string> WholeLineRuFields(OcrOptions options, string? docType, bool supportsSpace)
+    {
+        var eligible = new HashSet<string>(StringComparer.Ordinal);
+        if (!supportsSpace)
+        {
+            return eligible;
+        }
+        string dt = (docType ?? "").ToUpperInvariant();
+        if (dt.StartsWith("SNILS", StringComparison.Ordinal))
+        {
+            return eligible;
+        }
+        var enSet = new HashSet<string>(options.EnFields, StringComparer.Ordinal);
+        var splitSet = new HashSet<string>(options.NeededSplit, StringComparer.Ordinal);
+        bool isBirthcert = dt.Contains("BIRTHCERT", StringComparison.Ordinal);
+        foreach (string field in options.RuFields)
+        {
+            if (!splitSet.Contains(field) || enSet.Contains(field) || field == "Licence_number")
+            {
+                continue;
+            }
+            if (isBirthcert && field.Contains("date", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            eligible.Add(field);
+        }
+        return eligible;
+    }
+
     public static SplitOutcome Run(List<Field> fields, OcrOptions options, WordsDetector words,
-        string docType)
+        string docType, bool cyrillicSupportsSpace = false) =>
+        Run(fields, options, words.PredictTransform, docType, cyrillicSupportsSpace);
+
+    public static SplitOutcome Run(List<Field> fields, OcrOptions options,
+        Func<Image, (List<Box> Boxes, List<Image> Words)> splitPatch,
+        string docType, bool cyrillicSupportsSpace = false)
     {
         var flags = new SplitFlags();
 
@@ -169,7 +227,10 @@ public static class SplitWords
             .Where(i => !drop.Contains(i) && options.IsOcrField(fields[i].Box.Label))
             .OrderBy(i => (fields[i].Box.Y1 + fields[i].Box.Y2) / 2)];
 
-        var splitIndices = kept.Where(i => options.NeedsSplit(fields[i].Box.Label)).ToList();
+        HashSet<string> wholeRu = WholeLineRuFields(options, docType, cyrillicSupportsSpace);
+        var splitIndices = kept
+            .Where(i => options.NeedsSplit(fields[i].Box.Label) && !wholeRu.Contains(fields[i].Box.Label))
+            .ToList();
 
         // Splitting runs CONCURRENTLY across fields, one task each, capped at 8 to match the
         // reference's ThreadPoolExecutor(max_workers=8). Results are collected positionally.
@@ -177,7 +238,7 @@ public static class SplitWords
         if (splitIndices.Count > 0)
         {
             var tasks = splitIndices
-                .Select(i => (Func<(List<Box>, List<Image>)>)(() => words.PredictTransform(fields[i].Patch)))
+                .Select(i => (Func<(List<Box>, List<Image>)>)(() => splitPatch(fields[i].Patch)))
                 .ToList();
 
             (var results, Exception? error) = Group.Run(Group.MinLimit(8, splitIndices.Count), tasks);
@@ -290,7 +351,14 @@ public static class SplitWords
                     Label = label, Patches = patches, WordBoxes = [boxes], LineWordCounts = [patches.Count],
                 });
             }
-            return new SplitOutcome { Fields = output, Flags = flags, DateLines = dateLines, Detections = detections };
+            return new SplitOutcome
+            {
+                Fields = output,
+                Flags = flags,
+                DateLines = dateLines,
+                Detections = detections,
+                WholeLineFields = wholeRu,
+            };
         }
         catch
         {

@@ -90,6 +90,14 @@ func (m *Model) Close() error { return m.session.Close() }
 // Session exposes the underlying session, for callers that need its declared types.
 func (m *Model) Session() *inference.Session { return m.session }
 
+// Postprocessor returns the i-th configured postprocessor, or nil if out of range.
+func (m *Model) Postprocessor(i int) postprocess.Postprocessor {
+	if i < 0 || i >= len(m.post) {
+		return nil
+	}
+	return m.post[i]
+}
+
 // Predict runs the model on one image and post-processes every output.
 //
 // Outputs are mapped to postprocessors POSITIONALLY, which is what gives DocTypeAngles

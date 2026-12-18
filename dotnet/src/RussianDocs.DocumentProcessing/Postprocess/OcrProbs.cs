@@ -27,6 +27,7 @@ public sealed class OcrProbs : IPostprocessor
     private readonly string[] _alphabet;
 
     private readonly int _blankIndex;
+    private readonly int _spaceIndex;
     private readonly HashSet<int>? _allowed;
     private readonly HashSet<int>? _disallowed;
 
@@ -35,6 +36,9 @@ public sealed class OcrProbs : IPostprocessor
 
     /// <summary>The CTC blank class index (normally 0).</summary>
     public int BlankIndex => _blankIndex;
+
+    /// <summary>True when the model's alphabet contains a space (<c>' '</c>), enabling whole-line decoding.</summary>
+    public bool SupportsSpace => _spaceIndex > 0;
 
     /// <summary>
     /// </summary>
@@ -60,6 +64,12 @@ public sealed class OcrProbs : IPostprocessor
         _alphabet = [.. runes];
         _blankIndex = blankIndex;
 
+        // Space (when present in the model alphabet, e.g. line-level Cyrillic v3.1+) is a separator
+        // like CTC blank, never a diacritic to substitute with a letter. Keep it out of _disallowed;
+        // per-call suppression zeroes its column before argmax.
+        int spacePos = Array.IndexOf(_alphabet, " ");
+        _spaceIndex = spacePos >= 0 ? spacePos + 1 : -1;
+
         if (allowedChars is null)
         {
             return;
@@ -72,7 +82,7 @@ public sealed class OcrProbs : IPostprocessor
         _disallowed = [];
         for (int i = 0; i < _alphabet.Length; i++)
         {
-            if (allowedChars.Contains(_alphabet[i]))
+            if (allowedChars.Contains(_alphabet[i]) || (_spaceIndex > 0 && i + 1 == _spaceIndex))
             {
                 _allowed.Add(i + 1);
             }
@@ -87,8 +97,14 @@ public sealed class OcrProbs : IPostprocessor
 
     /// <summary>
     /// Greedy decode: argmax per timestep, mask, then collapse repeats and blanks.
+    ///
+    /// <para>
+    /// When <paramref name="allowSpace"/> is <c>false</c> and the model alphabet contains <c>' '</c>,
+    /// the space column is suppressed BEFORE argmax so CTC blank (or a real letter) wins instead of
+    /// triggering diacritic substitution.
+    /// </para>
     /// </summary>
-    public string Decode(NdArray output)
+    public string Decode(NdArray output, bool allowSpace = true)
     {
         ReadOnlySpan<float> data = output.AsFloat32();
         int[] shape = output.Shape;
@@ -111,11 +127,30 @@ public sealed class OcrProbs : IPostprocessor
 
         var indices = new int[steps];
         bool masking = _disallowed is { Count: > 0 };
+        bool suppressSpace = !allowSpace && _spaceIndex > 0 && _spaceIndex < classes;
 
         for (int t = 0; t < steps; t++)
         {
             ReadOnlySpan<float> row = data.Slice(t * classes, classes);
-            int best = Ops.Argmax(row);
+            int best;
+            if (!suppressSpace)
+            {
+                best = Ops.Argmax(row);
+            }
+            else
+            {
+                best = 0;
+                float bestVal = best == _spaceIndex ? float.NegativeInfinity : row[0];
+                for (int c = 1; c < classes; c++)
+                {
+                    float v = c == _spaceIndex ? float.NegativeInfinity : row[c];
+                    if (v > bestVal)
+                    {
+                        bestVal = v;
+                        best = c;
+                    }
+                }
+            }
 
             if (!masking || best == _blankIndex || _allowed!.Contains(best))
             {
@@ -131,7 +166,7 @@ public sealed class OcrProbs : IPostprocessor
             double bestScore = double.NegativeInfinity;
             for (int c = 0; c < classes; c++)
             {
-                if (c == _blankIndex || _disallowed!.Contains(c))
+                if (c == _blankIndex || _disallowed!.Contains(c) || (suppressSpace && c == _spaceIndex))
                 {
                     continue;
                 }

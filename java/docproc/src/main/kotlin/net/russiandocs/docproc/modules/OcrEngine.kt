@@ -18,7 +18,10 @@ import java.io.File
  */
 public interface OcrReader {
     public val alphabet: List<String>
+    public val supportsSpace: Boolean
+        get() = " " in alphabet
     public fun predict(word: Image): String
+    public fun predict(word: Image, allowSpace: Boolean): String = predict(word)
     public fun predictRaw(word: Image): NdArray
     public fun fixErrors(fieldType: String, text: String): String
 }
@@ -62,6 +65,13 @@ public class OcrEngine private constructor(
     public override val alphabet: List<String>
         get() = decoder.alphabet
 
+    /**
+     * True when the loaded OCR model has `' '` in its alphabet (line-level Cyrillic `accurate` v3.1+);
+     * `fast` and legacy word-level models return false.
+     */
+    public override val supportsSpace: Boolean
+        get() = decoder.supportsSpace
+
     /** Runs inference on one word crop and returns the raw softmax tensor (`[1, T, C]`). */
     public override fun predictRaw(word: Image): NdArray {
         val (tensor, _) = pre.apply(word)
@@ -69,8 +79,12 @@ public class OcrEngine private constructor(
         return raw[0]
     }
 
-    /** Decodes one word crop. */
-    public override fun predict(word: Image): String = decoder.decode(predictRaw(word))
+    /** Decodes one word crop (space suppressed by default for single-word compatibility). */
+    public override fun predict(word: Image): String = predict(word, allowSpace = false)
+
+    /** Decodes one word or line crop; pass [allowSpace] = true when reading a whole multi-word line. */
+    public override fun predict(word: Image, allowSpace: Boolean): String =
+        decoder.decode(predictRaw(word), allowSpace = allowSpace)
 
     /**
      * The per-field text corrections.

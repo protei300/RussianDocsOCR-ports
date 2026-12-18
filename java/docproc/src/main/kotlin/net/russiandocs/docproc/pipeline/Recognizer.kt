@@ -7,6 +7,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import net.russiandocs.docproc.config.ModelPaths
+import net.russiandocs.docproc.models.ModelConfig
 import net.russiandocs.docproc.imaging.Crop
 import net.russiandocs.docproc.imaging.Geometry
 import net.russiandocs.docproc.imaging.Image
@@ -391,6 +392,7 @@ public class Recognizer(
     private var _registrationStamps: RegistrationStamps? = null
     private var _registrationStampsChecked: Boolean = false
     private var _cyrillic: OcrEngine? = null
+    private var _cyrillicSupportsSpace: Boolean? = null
     private var _latin: OcrEngine? = null
     private var _pageRegistrar: PageRegistrar? = null
     private val cardRegistrars = HashMap<String, PageRegistrar?>()
@@ -412,7 +414,26 @@ public class Recognizer(
     private fun words(): WordsDetector =
         _words ?: WordsDetector(root, paths, device, intraOpThreads).also { _words = it }
     private fun cyrillic(): OcrEngine =
-        _cyrillic ?: OcrEngine.cyrillic(root, paths, Device.CPU, intraOpThreads, ocrTier).also { _cyrillic = it }
+        _cyrillic ?: OcrEngine.cyrillic(root, paths, Device.CPU, intraOpThreads, ocrTier).also {
+            _cyrillic = it
+            _cyrillicSupportsSpace = it.supportsSpace
+        }
+
+    /**
+     * Whether the configured Cyrillic OCR model has `' '` in its alphabet. Reads `model.json` directly when
+     * the ONNX session is not yet open (e.g. under [SessionPolicy.STAGED]), avoiding a double model load.
+     */
+    private fun cyrillicSupportsSpace(): Boolean {
+        _cyrillicSupportsSpace?.let { return it }
+        _cyrillic?.let { return it.supportsSpace.also { s -> _cyrillicSupportsSpace = s } }
+        val configKey = if (ocrTier == OcrTier.ACCURATE) "OCRCyrillicAccurate" else "OCRCyrillicFast"
+        val supported = runCatching {
+            val dir = File(ModelPaths.resolve(root, paths, configKey), "ONNX").path
+            ModelConfig.load(dir).outputs.firstOrNull()?.alphabet?.contains(' ') == true
+        }.getOrDefault(false)
+        _cyrillicSupportsSpace = supported
+        return supported
+    }
     private fun latin(): OcrEngine =
         _latin ?: OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier).also { _latin = it }
     private fun pageRegistrar(): PageRegistrar =
@@ -964,7 +985,8 @@ public class Recognizer(
                 val (bareType, docYear) = OcrOptions.splitDocType(meta.docType)
 
                 val splitStart = System.nanoTime()
-                val split = withWords { w -> SplitWords.run(fields, ocrOptions, w, bareType) }
+                val cyrSupportsSpace = cyrillicSupportsSpace()
+                val split = withWords { w -> SplitWords.run(fields, ocrOptions, w, bareType, cyrSupportsSpace) }
                 val fieldWords = split.fields
                 results.wordsFallback = split.fallback
                 results.wordsNoInk = split.noInk
@@ -998,7 +1020,10 @@ public class Recognizer(
                         // ---- stages: ocr.<Field>.words, join ------------------------------------
                         val ocrStart = System.nanoTime()
                         val (texts, rereadDates) = withOcrEngines { cyr, lat ->
-                            val t = Ocr.run(fieldWords, bareType, ocrOptions, cyr, lat, mrzZone, docYear)
+                            val t = Ocr.run(
+                                fieldWords, bareType, ocrOptions, cyr, lat, mrzZone, docYear,
+                                split.wholeLineFields,
+                            )
                             results.timings[TIMING_OCR] = (System.nanoTime() - ocrStart) / 1e9
                             Ocr.fixFms(t, bareType)
 

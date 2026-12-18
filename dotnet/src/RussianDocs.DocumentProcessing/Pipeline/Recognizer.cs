@@ -908,7 +908,7 @@ public sealed class Recognizer : IDisposable
                 (string bareType, string year) = OcrOptions.SplitDocType(meta.DocType);
 
                 SplitOutcome split = timings.Time(Timings.SplitWords,
-                    () => SplitWords.Run(fields, ocrOptions, _words, bareType));
+                    () => SplitWords.Run(fields, ocrOptions, _words, bareType, _cyrillic.SupportsSpace));
                 List<FieldWords> fieldWords = split.Fields;
                 results.WordsFallback = split.Flags.Fallback;
                 results.WordsNoInk = split.Flags.NoInk;
@@ -945,7 +945,7 @@ public sealed class Recognizer : IDisposable
                         // ---- stages: ocr.<Field>.words, join ------------------------------------
                         List<FieldText> texts = timings.Time(Timings.Ocr,
                             () => Ocr.Run(fieldWords, bareType, ocrOptions, _cyrillic, _latin, mrzZone,
-                                year.Length > 0 ? year : null));
+                                year.Length > 0 ? year : null, split.WholeLineFields));
                         Ocr.FixFms(texts, bareType);
 
                         // Ruler cleanup applies to the FINAL per-field values only: the reference emits

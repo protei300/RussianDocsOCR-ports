@@ -110,6 +110,21 @@ public class StsMarksTests
             Assert.That(OcrOptions.For("DL_2011").GlueTorn, Is.Empty);
         });
     }
+
+    [Test]
+    public void WholeLineReadings_SplitOnWhitespaceAndGlueTornWordAcrossLines()
+    {
+        OcrOptions sts = OcrOptions.For("STSBACK");
+        List<string> got = Ocr.GlueTorn(
+            "Special_marks",
+            [1, 1],
+            sts,
+            ["ЛИЗИНГОДАТЕЛЬ ООО ЭЛЕМЕНТ ЛИЗИН", "Г ПО ДОГОВОРУ ЛИЗИНГА"]);
+        Assert.That(got, Is.EqualTo(new[]
+        {
+            "ЛИЗИНГОДАТЕЛЬ", "ООО", "ЭЛЕМЕНТ", "ЛИЗИНГ", "ПО", "ДОГОВОРУ", "ЛИЗИНГА",
+        }));
+    }
 }
 
 [TestFixture]

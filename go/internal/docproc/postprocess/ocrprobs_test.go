@@ -187,3 +187,56 @@ func TestDecodeAcceptsUnbatchedShape(t *testing.T) {
 		t.Fatalf("want АБ, got %q", got)
 	}
 }
+
+// Space (when present in the alphabet, e.g. line-level Cyrillic v3.1+) is a separator
+// like CTC blank, never a diacritic to substitute with a letter:
+//   - allowSpace=true  -> "А Б"
+//   - allowSpace=false -> space suppressed (-Inf) before argmax, so blank wins -> "АБ".
+func TestDecodeSpaceEmittedWhenAllowedAndSuppressedToBlankWhenOff(t *testing.T) {
+	noSpace, err := NewOcrProbs("АБ", allowedOf("АБ"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noSpace.SupportsSpace() {
+		t.Fatal("alphabet without space must report SupportsSpace() == false")
+	}
+
+	// classes: 0=blank, 1='А', 2='Б', 3=' '
+	p, err := NewOcrProbs("АБ ", allowedOf("АБ"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.SupportsSpace() {
+		t.Fatal("alphabet with space must report SupportsSpace() == true")
+	}
+	a := probs(t, [][]float32{
+		{0.05, 0.90, 0.03, 0.02}, // А
+		{0.30, 0.05, 0.05, 0.60}, // space > blank > letters
+		{0.05, 0.03, 0.90, 0.02}, // Б
+	})
+	if got, err := p.Decode(a); err != nil || got != "А Б" {
+		t.Fatalf("Decode (allowSpace=true): got (%q, %v), want %q", got, err, "А Б")
+	}
+	if got, err := p.DecodeWithSpace(a, true); err != nil || got != "А Б" {
+		t.Fatalf("DecodeWithSpace(true): got (%q, %v), want %q", got, err, "А Б")
+	}
+	if got, err := p.DecodeWithSpace(a, false); err != nil || got != "АБ" {
+		t.Fatalf("DecodeWithSpace(false): got (%q, %v), want %q (blank must win, not a substituted letter)", got, err, "АБ")
+	}
+}
+
+// When a disallowed diacritic wins and allowSpace=false, space must also be suppressed in
+// the fallback search so an allowed letter wins instead of a space.
+func TestDecodeSpaceSuppressedInDisallowedFallback(t *testing.T) {
+	// classes: 0=blank, 1='И', 2='Ѣ' (disallowed), 3=' '
+	p, err := NewOcrProbs("ИѢ ", allowedOf("И"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := probs(t, [][]float32{
+		{0.10, 0.15, 0.50, 0.25}, // Ѣ wins, space is runner-up, И is best allowed non-space
+	})
+	if got, err := p.DecodeWithSpace(a, false); err != nil || got != "И" {
+		t.Fatalf("DecodeWithSpace(false) fallback: got (%q, %v), want %q", got, err, "И")
+	}
+}

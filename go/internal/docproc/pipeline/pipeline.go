@@ -962,7 +962,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	var fieldWords []FieldWords
 	var records []SplitRecord
 	if err := timings.Time(StageSplitWords, func() (e error) {
-		fieldWords, out.SplitFlags, records, e = SplitWords(fields, ocrOpts, r.words, bareType)
+		fieldWords, out.SplitFlags, records, e = SplitWords(fields, ocrOpts, r.words, bareType, r.cyr.SupportsSpace())
 		return
 	}); err != nil {
 		return fail(err)
