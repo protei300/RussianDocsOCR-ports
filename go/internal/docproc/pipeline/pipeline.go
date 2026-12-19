@@ -278,10 +278,17 @@ func NewRecognizer(opts RecognizerOptions) (*Recognizer, error) {
 			"frames. Run scripts/fetch_models.py for a weight set that has them.")
 	}
 	step(func() (e error) { r.doctype, e = modules.NewDocTypeAngles(root, paths, f, dev, th); return })
-	step(func() (e error) { r.glare, e = modules.NewGlare(root, paths, f, dev, th); return })
-	step(func() (e error) { r.blur, e = modules.NewBlur(root, paths, f, dev, th); return })
-	step(func() (e error) { r.printSpoof, e = modules.NewPrintSpoofing(root, paths, f, dev, th); return })
-	step(func() (e error) { r.lcdSpoof, e = modules.NewLCDSpoofing(root, paths, f, dev, th); return })
+	// Quality models are tiny (~0.39M params) and execute concurrently with Borders.
+	// Capping them to 1 intra-op thread on CPU prevents 5xN thread oversubscription
+	// so they hide cleanly behind Borders without slowing it down.
+	qualTh := th
+	if dev == inference.CPU {
+		qualTh = 1
+	}
+	step(func() (e error) { r.glare, e = modules.NewGlare(root, paths, f, dev, qualTh); return })
+	step(func() (e error) { r.blur, e = modules.NewBlur(root, paths, f, dev, qualTh); return })
+	step(func() (e error) { r.printSpoof, e = modules.NewPrintSpoofing(root, paths, f, dev, qualTh); return })
+	step(func() (e error) { r.lcdSpoof, e = modules.NewLCDSpoofing(root, paths, f, dev, qualTh); return })
 	step(func() (e error) { r.borders, e = modules.NewDocDetector(root, paths, f, dev, th); return })
 	step(func() (e error) { r.fields, e = modules.NewTextFieldsDetector(root, paths, f, dev, th); return })
 	if r.doctype != nil && r.doctype.MigrationEnabled() {
@@ -672,22 +679,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 		return out, nil
 	}
 
-	// ---- stage: quality ---------------------------------------------------
-	groupStart := time.Now()
-	quality, qualityTimes, err := r.runQuality(upright, meta.DocTypeConfidence)
-	if err != nil {
-		return fail(err)
-	}
-	out.Quality = quality
-	if err := sink.Emit("quality", quality); err != nil {
-		return fail(err)
-	}
-	if opts.UpTo == "quality" {
-		out.Timings = timings.Report()
-		return out, nil
-	}
-
-	// ---- stages: borders.segments, borders.canvas -------------------------
+	// ---- stages: quality, borders.segments, borders.canvas ----------------
 	// max_pages is 2 for passport spreads (internal and external passports); every other
 	// type passes 1 so a background blob can never be stitched in as a second page.
 	lowerType := strings.ToLower(meta.DocType)
@@ -699,21 +691,70 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	if isSpread {
 		maxPages = 2
 	}
-	detectStart := time.Now()
-	det, err := r.borders.PredictTransform(upright, maxPages)
-	if err != nil {
+
+	groupStart := time.Now()
+	if opts.UpTo == "quality" {
+		quality, _, err := r.runQuality(upright, meta.DocTypeConfidence)
+		if err != nil {
+			return fail(err)
+		}
+		out.Quality = quality
+		if err := sink.Emit("quality", quality); err != nil {
+			return fail(err)
+		}
+		out.Timings = timings.Report()
+		return out, nil
+	}
+
+	// Run the four quality classifiers and Borders concurrently in one group, matching
+	// pipeline/quality.py::_quality_and_borders_parallel.
+	var (
+		quality      map[string]any
+		qualityTimes map[string]time.Duration
+		qualErr      error
+		det          modules.DocDetectorResult
+		detTook      time.Duration
+		detErr       error
+		qbWG         sync.WaitGroup
+	)
+	qbWG.Add(2)
+	go func() {
+		defer qbWG.Done()
+		quality, qualityTimes, qualErr = r.runQuality(upright, meta.DocTypeConfidence)
+	}()
+	go func() {
+		defer qbWG.Done()
+		detectStart := time.Now()
+		det, detErr = r.borders.PredictTransform(upright, maxPages)
+		detTook = time.Since(detectStart)
+	}()
+	qbWG.Wait()
+	if detErr == nil {
+		// Register ownership immediately so fail() releases Canvas and Pages if quality
+		// or sink emission returns an error.
+		out.owned = append(out.owned, det.Canvas)
+		out.owned = append(out.owned, det.Pages...)
+	}
+	if qualErr != nil {
+		return fail(qualErr)
+	}
+	if detErr != nil {
+		return fail(detErr)
+	}
+
+	out.Quality = quality
+	if err := sink.Emit("quality", quality); err != nil {
 		return fail(err)
 	}
+
 	canvas := det.Canvas
 	out.Segments = det.Segments
-	out.owned = append(out.owned, canvas)
 	pages, pageQuads, placements := det.Pages, det.PageQuads, det.Placements
 	// The map from the canvas the later stages read back to the image the border stage received
 	// (DocDetector.geometry): REPLACED whenever a stage rebuilds the pages or the canvas.
 	detGeo, pageGeos := det.Geometry, det.PageGeometries
-	out.owned = append(out.owned, pages...)
 
-	qualityTimes[StageDocDetector] = time.Since(detectStart)
+	qualityTimes[StageDocDetector] = detTook
 	timings.RecordGroup(StageQualityAndBorders, time.Since(groupStart), qualityTimes)
 
 	// _register_pages: rebuild the internal-passport canvas from template-registered
@@ -962,7 +1003,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	var fieldWords []FieldWords
 	var records []SplitRecord
 	if err := timings.Time(StageSplitWords, func() (e error) {
-		fieldWords, out.SplitFlags, records, e = SplitWords(fields, ocrOpts, r.words, bareType, r.cyr.SupportsSpace())
+		fieldWords, out.SplitFlags, records, e = SplitWords(fields, ocrOpts, r.words, bareType, r.cyr.SupportsSpace(), r.lat.SupportsSpace())
 		return
 	}); err != nil {
 		return fail(err)
@@ -1113,6 +1154,12 @@ func emitFieldChecks(out *Results, docType string, sink StageSink) error {
 func (r *Recognizer) runQuality(img imaging.Image, docConf float64) (
 	map[string]any, map[string]time.Duration, error) {
 
+	// Share the 896x512 resize + RGB->BGR flip + 28-tile packing between Glare and Blur.
+	sharedTiles, err := modules.PrepareQualityTiles(img)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	type verdict struct {
 		key, stage, label string
 		took              time.Duration
@@ -1125,8 +1172,8 @@ func (r *Recognizer) runQuality(img imaging.Image, docConf float64) (
 		}
 	}
 	labels, err := RunGroup(0, []func() (verdict, error){
-		timed("Glare", StageGlare, func() (string, float64, error) { return r.glare.Predict(img) }),
-		timed("Blur", StageBlur, func() (string, float64, error) { return r.blur.Predict(img) }),
+		timed("Glare", StageGlare, func() (string, float64, error) { return r.glare.PredictFromTiles(sharedTiles, img) }),
+		timed("Blur", StageBlur, func() (string, float64, error) { return r.blur.PredictFromTiles(sharedTiles, img) }),
 		timed("PrintSpoofing", StagePrintSpoofing,
 			func() (string, float64, error) { return r.printSpoof.Predict(img) }),
 		timed("LCDSpoofing", StageLcdSpoofing,

@@ -136,6 +136,39 @@ public object Ocr {
 
     private data class Quad(val x1: Int, val y1: Int, val x2: Int, val y2: Int)
 
+    /**
+     * Engine selection per word of a field (`"cyr"`, `"lat"`, or null when unread).
+     * Port of `ReadingStage._word_engines`.
+     */
+    private fun wordEngines(
+        fieldName: String,
+        docType: String,
+        nWords: Int,
+        options: OcrOptions,
+        docYear: String,
+        wholeLineFields: Set<String>,
+    ): List<String?> {
+        val byYear = options.engineByYear[fieldName]?.get(docYear)
+        if (byYear == "lat") {
+            return List(nWords) { "lat" }
+        }
+        if (byYear == "cyr" || fieldName in options.ruFields) {
+            return List(nWords) { "cyr" }
+        }
+        if (docType == "SNILS" && fieldName in wholeLineFields) {
+            return List(nWords) { "cyr" }
+        }
+        val rest = if (fieldName.contains("date", ignoreCase = true) || fieldName in options.enFields) {
+            "lat"
+        } else {
+            null
+        }
+        if (docType == "SNILS") {
+            return List(nWords) { i -> if (i % 2 == 1) "cyr" else rest }
+        }
+        return List(nWords) { rest }
+    }
+
     /** Routes every word crop to an engine and joins the results per field. */
     public fun run(
         fields: List<FieldWords>,
@@ -146,50 +179,29 @@ public object Ocr {
         mrzZone: MrzZone? = null,
         /** The form year, the label suffix (`Pipeline._doc_year`); empty when the label has none. */
         docYear: String = "",
-        /** Pure-Cyrillic multi-word fields read whole with space emission enabled. */
+        /** Multi-word fields read whole with space emission enabled (Cyrillic or Latin). */
         wholeLineFields: Set<String> = emptySet(),
     ): List<FieldText> {
         val output = ArrayList<FieldText>(fields.size)
 
         for (fw in fields) {
             var words = mutableListOf<String>()
+            val kinds = wordEngines(fw.label, docType, fw.patches.size, options, docYear, wholeLineFields)
+            val allowSpace = fw.label in wholeLineFields
             for (i in fw.patches.indices) {
+                val kind = kinds[i] ?: continue
                 val patch = fw.patches[i]
-
-                // An engine that follows the form's edition (`engine_by_year`): the make is printed in Latin on
-                // the new vehicle certificate and in Cyrillic on the old one. Asked BEFORE every other rule, as
-                // the reference does; a line the table does not name keeps the routing below.
-                val byYear = options.engineByYear[fw.label]?.get(docYear)
-                if (byYear == "lat") {
-                    words += latin.fixErrors(fw.label, latin.predict(patch))
-                    continue
+                val engine = if (kind == "cyr") cyrillic else latin
+                val raw = if (allowSpace) {
+                    engine.predict(patch, allowSpace = true)
+                } else {
+                    engine.predict(patch)
                 }
-
-                // **SNILS routes by word-index PARITY, not by field semantics.** Its dates read like
-                // "26 СЕНТЯБРЯ 1997 ГОДА", so odd-indexed words go to the CYRILLIC engine even inside a date
-                // field. It looks like a bug and it is load-bearing: without it the Russian month name is
-                // decoded by the Latin engine and comes out as noise.
-                //
-                // The order of these branches is the reference's, and it matters — the parity rule is checked
-                // BEFORE the date rule, or SNILS months would be routed as dates.
-                if (byYear == "cyr" || (docType == "SNILS" && i % 2 == 1) || fw.label in options.ruFields) {
-                    val raw = if (fw.label in wholeLineFields) {
-                        cyrillic.predict(patch, allowSpace = true)
-                    } else {
-                        cyrillic.predict(patch)
-                    }
-                    words += cyrillic.fixErrors(fw.label, raw)
-                } else if (fw.label.contains("date", ignoreCase = true)) {
-                    words += latin.fixErrors(fw.label, latin.predict(patch))
-                } else if (fw.label in options.enFields) {
-                    var result = latin.fixErrors(fw.label, latin.predict(patch))
-                    if (fw.label == "MRZ") {
-                        result = readMrz(i, result, mrzZone, latin)
-                    }
-                    words += result
+                var result = engine.fixErrors(fw.label, raw)
+                if (kind == "lat" && fw.label == "MRZ") {
+                    result = readMrz(i, result, mrzZone, latin)
                 }
-                // No else: a field that is neither Russian, a date, nor English contributes no words. The
-                // reference has the same gap, and a fallback here would invent text.
+                words += result
             }
             if (docType.lowercase().contains("birthcert") &&
                 fw.label == "Licence_number" &&

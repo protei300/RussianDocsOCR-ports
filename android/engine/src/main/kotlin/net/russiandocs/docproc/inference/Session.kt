@@ -47,6 +47,9 @@ public class Session(
         try {
             val threads = if (intraOpThreads > 0) intraOpThreads else 2
             options.setIntraOpNumThreads(threads)
+            if (intraOpThreads > 0) {
+                options.setInterOpNumThreads(1)
+            }
             if (AndroidRuntimeConfig.disableCpuMemArena) {
                 options.setCPUArenaAllocator(false)
                 options.setMemoryPatternOptimization(false)

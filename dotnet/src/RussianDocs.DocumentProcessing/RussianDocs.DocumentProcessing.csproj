@@ -46,6 +46,7 @@
       not a project reference: the library still knows nothing of the service.
     -->
     <InternalsVisibleTo Include="RussianDocs.Service.Tests" />
+    <InternalsVisibleTo Include="RussianDocs.DocumentProcessing.Tests" />
   </ItemGroup>
 
 </Project>

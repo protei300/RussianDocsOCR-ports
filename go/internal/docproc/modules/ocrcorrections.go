@@ -105,19 +105,26 @@ func CheckRusSex(sex string) string {
 	return "Ж"
 }
 
-// CheckDriverClass keeps only valid driver-category characters.
+// CheckDriverClass keeps only valid driver-category characters, preserving word-separating
+// spaces for space-capable whole-line Latin OCR (e.g. "B B1 M" -> "B B1 M").
 //
 // The allowed set is ASCII "ABCDEM1" — Latin letters, because the categories are printed
 // in Latin on the licence.
 func CheckDriverClass(driverClass string) string {
 	const allowed = "ABCDEM1"
-	var b strings.Builder
-	for _, r := range strings.ReplaceAll(driverClass, " ", "") {
-		if strings.ContainsRune(allowed, r) {
-			b.WriteRune(r)
+	var tokens []string
+	for _, tok := range strings.Fields(driverClass) {
+		var b strings.Builder
+		for _, r := range tok {
+			if strings.ContainsRune(allowed, r) {
+				b.WriteRune(r)
+			}
+		}
+		if b.Len() > 0 {
+			tokens = append(tokens, b.String())
 		}
 	}
-	return b.String()
+	return strings.Join(tokens, " ")
 }
 
 // StripEdgeDots removes stray LEADING dots the detector sometimes prepends to names.

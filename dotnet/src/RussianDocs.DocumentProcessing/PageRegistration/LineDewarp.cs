@@ -154,94 +154,114 @@ public static class LineDewarp
                 }
             }
         }
-        var ink = new float[bytes.Length];
         for (int i = 0; i < bytes.Length; i++)
         {
-            ink[i] = bytes[i] / 255.0f;
+            bytes[i] = bytes[i] > 0 ? (byte)1 : (byte)0;
         }
-        var ones = new float[bytes.Length];
-        Array.Fill(ones, 1.0f);
 
         Point2f centre = new(w / 2.0f, h / 2.0f);
         (int X, int Y, int W, int H)[] boxes = [.. cells.Select(c =>
             ((int)(c.X * ProfileScale), (int)(c.Y * ProfileScale),
              Math.Max(2, (int)(c.W * ProfileScale)), Math.Max(2, (int)(c.H * ProfileScale))))];
 
-        using var inkMat = Mat.FromPixelData(h, w, MatType.CV_32FC1, ink);
-        using var validMat = Mat.FromPixelData(h, w, MatType.CV_32FC1, ones);
+        using var binMat = Mat.FromPixelData(h, w, MatType.CV_8UC1, bytes);
+        using var valMat = new Mat(h, w, MatType.CV_8UC1, Scalar.All(1));
+
+        // Cache per unique angle: overlapping fine windows (and integer angles already scored in
+        // the coarse pass) reuse their rotated projection scores bit-exact (line_dewarp.py).
+        var angleCache = new Dictionary<double, double[]>();
+
+        double[] ScoreOne(double angle)
+        {
+            double key = Math.Round(angle, 6, MidpointRounding.ToEven);
+            if (angleCache.TryGetValue(key, out double[]? hit))
+            {
+                return hit;
+            }
+            var rowOut = new double[boxes.Length];
+            using Mat m = Cv2.GetRotationMatrix2D(centre, angle, 1.0);
+            using var rot = new Mat();
+            using var cnt = new Mat();
+            Cv2.WarpAffine(binMat, rot, m, new Size(w, h), InterpolationFlags.Nearest,
+                BorderTypes.Constant, Scalar.All(0));
+            Cv2.WarpAffine(valMat, cnt, m, new Size(w, h), InterpolationFlags.Nearest,
+                BorderTypes.Constant, Scalar.All(0));
+            rot.GetArray(out byte[] rotB);
+            cnt.GetArray(out byte[] cntB);
+            // cumulative sums along x, int32 (np.cumsum(..., axis=1, dtype=np.int32))
+            var rotC = new int[h * w];
+            var cntC = new int[h * w];
+            for (int y = 0; y < h; y++)
+            {
+                int rowStart = y * w;
+                int rs = 0, cs = 0;
+                for (int x = 0; x < w; x++)
+                {
+                    rs += rotB[rowStart + x];
+                    cs += cntB[rowStart + x];
+                    rotC[rowStart + x] = rs;
+                    cntC[rowStart + x] = cs;
+                }
+            }
+            for (int j = 0; j < boxes.Length; j++)
+            {
+                (int bx, int by, int bw, int bh) = boxes[j];
+                int x2 = Math.Min(bx + bw, w) - 1;
+                int yEnd = Math.Min(by + bh, h);
+                int rows = yEnd - by;
+                if (rows <= 0)
+                {
+                    continue;
+                }
+                var inkRow = new float[rows];
+                var cntRow = new float[rows];
+                float cmax = float.NegativeInfinity;
+                for (int y = by; y < yEnd; y++)
+                {
+                    int rowStart = y * w;
+                    inkRow[y - by] = rotC[rowStart + x2] - (bx > 0 ? rotC[rowStart + bx - 1] : 0);
+                    cntRow[y - by] = cntC[rowStart + x2] - (bx > 0 ? cntC[rowStart + bx - 1] : 0);
+                    cmax = Math.Max(cmax, cntRow[y - by]);
+                }
+                if (cmax <= 0)
+                {
+                    continue;
+                }
+                double threshold = 0.6 * cmax;
+                var prof = new List<float>();
+                for (int y = 0; y < rows; y++)
+                {
+                    if (cntRow[y] >= threshold)
+                    {
+                        prof.Add(inkRow[y] / Math.Max(cntRow[y], 1.0f));
+                    }
+                }
+                if (prof.Count > 2)
+                {
+                    double mean = 0;
+                    foreach (float v in prof)
+                    {
+                        mean += v;
+                    }
+                    mean /= prof.Count;
+                    double variance = 0;
+                    foreach (float v in prof)
+                    {
+                        variance += (v - mean) * (v - mean);
+                    }
+                    rowOut[j] = (float)(variance / prof.Count);
+                }
+            }
+            angleCache[key] = rowOut;
+            return rowOut;
+        }
 
         double[][] Score(double[] angles)
         {
             var output = new double[angles.Length][];
             for (int a = 0; a < angles.Length; a++)
             {
-                output[a] = new double[boxes.Length];
-                using Mat m = Cv2.GetRotationMatrix2D(centre, angles[a], 1.0);
-                using var rot = new Mat();
-                using var cnt = new Mat();
-                Cv2.WarpAffine(inkMat, rot, m, new Size(w, h), InterpolationFlags.Nearest,
-                    BorderTypes.Constant, Scalar.All(0));
-                Cv2.WarpAffine(validMat, cnt, m, new Size(w, h), InterpolationFlags.Nearest,
-                    BorderTypes.Constant, Scalar.All(0));
-                rot.GetArray(out float[] r);
-                cnt.GetArray(out float[] c);
-                // cumulative sums along x, float32 (np.cumsum(..., dtype=np.float32))
-                for (int y = 0; y < h; y++)
-                {
-                    for (int x = 1; x < w; x++)
-                    {
-                        r[y * w + x] += r[y * w + x - 1];
-                        c[y * w + x] += c[y * w + x - 1];
-                    }
-                }
-                for (int j = 0; j < boxes.Length; j++)
-                {
-                    (int bx, int by, int bw, int bh) = boxes[j];
-                    int x2 = Math.Min(bx + bw, w) - 1;
-                    int yEnd = Math.Min(by + bh, h);
-                    int rows = yEnd - by;
-                    if (rows <= 0)
-                    {
-                        continue;
-                    }
-                    var inkRow = new float[rows];
-                    var cntRow = new float[rows];
-                    float cmax = float.NegativeInfinity;
-                    for (int y = by; y < yEnd; y++)
-                    {
-                        inkRow[y - by] = r[y * w + x2] - (bx > 0 ? r[y * w + bx - 1] : 0f);
-                        cntRow[y - by] = c[y * w + x2] - (bx > 0 ? c[y * w + bx - 1] : 0f);
-                        cmax = Math.Max(cmax, cntRow[y - by]);
-                    }
-                    if (cmax <= 0)
-                    {
-                        continue;
-                    }
-                    float threshold = 0.6f * cmax;
-                    var prof = new List<float>();
-                    for (int y = 0; y < rows; y++)
-                    {
-                        if (cntRow[y] >= threshold)
-                        {
-                            prof.Add(inkRow[y] / Math.Max(cntRow[y], 1.0f));
-                        }
-                    }
-                    if (prof.Count > 2)
-                    {
-                        double mean = 0;
-                        foreach (float v in prof)
-                        {
-                            mean += v;
-                        }
-                        mean /= prof.Count;
-                        double variance = 0;
-                        foreach (float v in prof)
-                        {
-                            variance += (v - mean) * (v - mean);
-                        }
-                        output[a][j] = (float)(variance / prof.Count);
-                    }
-                }
+                output[a] = ScoreOne(angles[a]);
             }
             return output;
         }

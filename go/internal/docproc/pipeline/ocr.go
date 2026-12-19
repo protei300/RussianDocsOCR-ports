@@ -223,6 +223,34 @@ func readMrz(zone *MrzZone, lat *modules.OcrEngine, lineIndex int, text string) 
 	return best, nil
 }
 
+// wordEngine selects the OCR engine ("cyr", "lat", or "") for one word patch.
+// Port of ReadingStage._word_engines (pipeline/reading.py).
+//
+// On SNILS with space-capable whole-line OCR (wholeLine=true), all SNILS fields —
+// including worded dates and Licence_number — are routed to Cyrillic. On legacy split
+// SNILS (wholeLine=false), word-index parity routes odd-indexed words to Cyrillic so
+// Russian month names interleaved with digits go to the Cyrillic engine.
+func wordEngine(fieldName, docType, year string, opts OcrOptions, wholeLine bool, wordIdx int) string {
+	byYear := opts.EngineFor(fieldName, year)
+	if byYear == "lat" {
+		return "lat"
+	}
+	if byYear == "cyr" || contains(opts.RuFields, fieldName) {
+		return "cyr"
+	}
+	if docType == "SNILS" && wholeLine {
+		return "cyr"
+	}
+	rest := ""
+	if strings.Contains(strings.ToLower(fieldName), "date") || contains(opts.EnFields, fieldName) {
+		rest = "lat"
+	}
+	if docType == "SNILS" && wordIdx%2 == 1 {
+		return "cyr"
+	}
+	return rest
+}
+
 // OcrFields recognises every field's words and joins them.
 // Port of pipeline/reading.py::Pipeline._ocr_serial.
 //
@@ -246,43 +274,17 @@ func OcrFields(fields []FieldWords, docType, year string, opts OcrOptions,
 	out := make([]FieldText, 0, len(fields))
 	for _, fw := range fields {
 		words := []string{}
-		byYear := opts.EngineFor(fw.Label, year)
 		for i, patch := range fw.Patches {
-			// Three branches, and the FIRST one carries a precedence subtlety worth
-			// spelling out: Python's `doc_type == 'SNILS' and i % 2 == 1 or field_name in
-			// ru_fields` binds `and` tighter than `or`, so it reads
-			// `(SNILS and odd) or (in ru_fields)`.
-			//
-			// SNILS is the one type where a WORD-INDEX PARITY check decides the engine
-			// regardless of field name: its dates read "31 октября 1998", Russian month
-			// names interleaved with digits, so odd-indexed words must go to the Cyrillic
-			// engine even though the field itself is date-routed below.
-			switch {
-			// The engine a form year asks for comes FIRST (Pipeline._engine_by_year): the
-			// make of the 2019 form is printed in Latin, of the old one in Cyrillic.
-			case byYear == "lat":
-				text, err := lat.Predict(patch)
-				if err != nil {
-					return nil, err
-				}
-				words = append(words, lat.FixErrors(fw.Label, text))
-
-			case byYear == "cyr" || (docType == "SNILS" && i%2 == 1) || contains(opts.RuFields, fw.Label):
+			switch wordEngine(fw.Label, docType, year, opts, fw.WholeLine, i) {
+			case "cyr":
 				text, err := cyr.PredictWithSpace(patch, fw.WholeLine)
 				if err != nil {
 					return nil, err
 				}
 				words = append(words, cyr.FixErrors(fw.Label, text))
 
-			case strings.Contains(strings.ToLower(fw.Label), "date"):
-				text, err := lat.Predict(patch)
-				if err != nil {
-					return nil, err
-				}
-				words = append(words, lat.FixErrors(fw.Label, text))
-
-			case contains(opts.EnFields, fw.Label):
-				text, err := lat.Predict(patch)
+			case "lat":
+				text, err := lat.PredictWithSpace(patch, fw.WholeLine)
 				if err != nil {
 					return nil, err
 				}

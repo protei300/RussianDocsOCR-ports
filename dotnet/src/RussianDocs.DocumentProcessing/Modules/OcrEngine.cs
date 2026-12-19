@@ -101,7 +101,7 @@ public sealed class OcrEngine : IOcrReader, IDisposable
 
     /// <summary>
     /// True when the loaded OCR model has <c>' '</c> in its alphabet (line-level Cyrillic <c>accurate</c>
-    /// v3.1+); <c>fast</c> and older models remain word-level without space.
+    /// v3.1+ and Latin <c>accurate</c> v3.3+); <c>fast</c> and older models remain word-level without space.
     /// </summary>
     public bool SupportsSpace => _decoder.SupportsSpace;
 

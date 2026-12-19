@@ -1,4 +1,7 @@
+using System.Numerics;
+using OpenCvSharp;
 using RussianDocs.DocumentProcessing.Imaging;
+using Point = RussianDocs.DocumentProcessing.Imaging.Point;
 
 namespace RussianDocs.DocumentProcessing.PageRegistration;
 
@@ -99,7 +102,7 @@ public static class QuadFit
             return (init, new Info { Method = "polygon", Reason = "few points" });
         }
 
-        var rng = new Random(seed);
+        var rng = new NumPyPcg64(seed);
         var usable = new bool[pts.Length];
         for (int i = 0; i < pts.Length; i++)
         {
@@ -350,21 +353,24 @@ public static class QuadFit
     }
 
     /// <summary>
-    /// RANSAC line through <paramref name="pts"/>; two rounds of least-squares refit afterwards
-    /// (<c>cv2.fitLine</c> with <c>DIST_L2</c> is ordinary total least squares: centroid plus the
-    /// leading eigenvector of the centred covariance — <see cref="FitLineLs"/>).
+    /// RANSAC line through <paramref name="pts"/>; two rounds of <c>cv2.fitLine(..., DIST_L2)</c>
+    /// refit afterwards. Draws pairs via <see cref="NumPyPcg64"/> (<c>np.random.default_rng(seed)</c>)
+    /// in the reference's two-batch order (<c>i</c>, then <c>j</c>) so the fitted quad matches Python
+    /// bit-for-bit.
     /// </summary>
-    private static (Point P0, Point Dir, bool[] Inliers)? FitLineRansac(Point[] pts, double thr, Random rng)
+    private static (Point P0, Point Dir, bool[] Inliers)? FitLineRansac(Point[] pts, double thr, NumPyPcg64 rng)
     {
         int n = pts.Length;
         if (n < 2)
         {
             return null;
         }
+        int[] iArr = rng.Integers(n, RansacSamples);
+        int[] jArr = rng.Integers(n, RansacSamples);
         int bestCount = -1, bestI = 0, bestJ = 0;
         for (int s = 0; s < RansacSamples; s++)
         {
-            int i = rng.Next(n), j = rng.Next(n);
+            int i = iArr[s], j = jArr[s];
             double dx = pts[j].X - pts[i].X, dy = pts[j].Y - pts[i].Y;
             double l = Math.Sqrt(dx * dx + dy * dy);
             if (l <= 1e-6)
@@ -407,19 +413,21 @@ public static class QuadFit
 
         for (int iter = 0; iter < 2; iter++)
         {
-            var sel = new List<Point>();
+            var sel = new List<Point2f>();
             for (int i = 0; i < n; i++)
             {
                 if (inl[i])
                 {
-                    sel.Add(pts[i]);
+                    sel.Add(new Point2f((float)pts[i].X, (float)pts[i].Y));
                 }
             }
             if (sel.Count < 2)
             {
                 return null;
             }
-            (p0, dir) = FitLineLs([.. sel]);
+            Line2D line = Cv2.FitLine(sel, DistanceTypes.L2, 0, 0.01, 0.01);
+            p0 = new Point(line.X1, line.Y1);
+            dir = new Point(line.Vx, line.Vy);
             double nx2 = -dir.Y, ny2 = dir.X;
             inl = new bool[n];
             for (int i = 0; i < n; i++)
@@ -428,58 +436,150 @@ public static class QuadFit
                 inl[i] = Math.Abs(rx * nx2 + ry * ny2) < thr;
             }
         }
-        return (p0, dir, inl);
+        int inlierCount = 0;
+        foreach (bool b in inl)
+        {
+            if (b)
+            {
+                inlierCount++;
+            }
+        }
+        return inlierCount < 2 ? null : (p0, dir, inl);
     }
 
-    /// <summary>Total least squares through a point set: centroid + leading eigenvector of the
-    /// centred 2x2 covariance, matching <c>cv2.fitLine(..., cv2.DIST_L2, ...)</c>.</summary>
-    private static (Point P0, Point Dir) FitLineLs(Point[] pts)
+    /// <summary>
+    /// Bit-exact port of NumPy's <c>np.random.default_rng(seed)</c> (<c>SeedSequence</c> +
+    /// <c>PCG64</c> XSL-RR-128/64 + Lemire bounded uint32 draw) so <see cref="FitQuadLines"/> draws
+    /// identical RANSAC sample pairs to Python.
+    /// </summary>
+    internal sealed class NumPyPcg64
     {
-        double mx = 0, my = 0;
-        foreach (Point p in pts)
+        private const uint InitA = 0x43b0d7e5u;
+        private const uint MultA = 0x931e8875u;
+        private const uint InitB = 0x8b51f9ddu;
+        private const uint MultB = 0x58f38dedu;
+        private const uint MixMultL = 0xca01f9ddu;
+        private const uint MixMultR = 0x4973f715u;
+        private const int XShift = 16;
+        private static readonly UInt128 Multiplier = new(2549297995355413924UL, 4865540595714422341UL);
+
+        private UInt128 _state;
+        private readonly UInt128 _inc;
+        private bool _hasU32;
+        private uint _u32;
+
+        public NumPyPcg64(int seed)
         {
-            mx += p.X;
-            my += p.Y;
+            uint[] w = SeedSequenceGenerate((uint)seed, 8);
+            ulong u0 = w[0] | ((ulong)w[1] << 32);
+            ulong u1 = w[2] | ((ulong)w[3] << 32);
+            ulong u2 = w[4] | ((ulong)w[5] << 32);
+            ulong u3 = w[6] | ((ulong)w[7] << 32);
+            var initState = new UInt128(u0, u1);
+            var initSeq = new UInt128(u2, u3);
+            _inc = (initSeq << 1) | UInt128.One;
+            _state = UInt128.Zero;
+            Step();
+            _state += initState;
+            Step();
         }
-        double n = pts.Length;
-        mx /= n;
-        my /= n;
-        double sxx = 0, sxy = 0, syy = 0;
-        foreach (Point p in pts)
+
+        private static uint[] SeedSequenceGenerate(uint seed, int nWords)
         {
-            double dx = p.X - mx, dy = p.Y - my;
-            sxx += dx * dx;
-            sxy += dx * dy;
-            syy += dy * dy;
+            var pool = new uint[4];
+            uint hashConst = InitA;
+            uint HashMix(uint v)
+            {
+                v ^= hashConst;
+                hashConst *= MultA;
+                v *= hashConst;
+                v ^= v >> XShift;
+                return v;
+            }
+            static uint Mix(uint x, uint y)
+            {
+                uint r = MixMultL * x - MixMultR * y;
+                r ^= r >> XShift;
+                return r;
+            }
+
+            pool[0] = HashMix(seed);
+            for (int i = 1; i < 4; i++)
+            {
+                pool[i] = HashMix(0);
+            }
+            for (int iSrc = 0; iSrc < 4; iSrc++)
+            {
+                for (int iDst = 0; iDst < 4; iDst++)
+                {
+                    if (iSrc != iDst)
+                    {
+                        pool[iDst] = Mix(pool[iDst], HashMix(pool[iSrc]));
+                    }
+                }
+            }
+
+            var outWords = new uint[nWords];
+            uint hc = InitB;
+            for (int k = 0; k < nWords; k++)
+            {
+                uint dv = pool[k % 4] ^ hc;
+                hc *= MultB;
+                dv *= hc;
+                dv ^= dv >> XShift;
+                outWords[k] = dv;
+            }
+            return outWords;
         }
-        double trace = sxx + syy;
-        double diff = sxx - syy;
-        double disc = Math.Sqrt(diff * diff + 4 * sxy * sxy);
-        double lambda1 = (trace + disc) / 2;
-        double vx, vy;
-        if (Math.Abs(sxy) > 1e-12)
+
+        private void Step() => _state = _state * Multiplier + _inc;
+
+        private ulong NextU64()
         {
-            vx = lambda1 - syy;
-            vy = sxy;
+            Step();
+            ulong xs = (ulong)(_state >> 64) ^ (ulong)_state;
+            int rot = (int)(_state >> 122);
+            return BitOperations.RotateRight(xs, rot);
         }
-        else if (sxx >= syy)
+
+        private uint NextU32()
         {
-            vx = 1;
-            vy = 0;
+            if (_hasU32)
+            {
+                _hasU32 = false;
+                return _u32;
+            }
+            ulong v = NextU64();
+            _hasU32 = true;
+            _u32 = (uint)(v >> 32);
+            return (uint)v;
         }
-        else
+
+        public int[] Integers(int bound, int count)
         {
-            vx = 0;
-            vy = 1;
+            var result = new int[count];
+            if (bound <= 1)
+            {
+                return result;
+            }
+            uint rngP1 = (uint)bound;
+            for (int k = 0; k < count; k++)
+            {
+                ulong m = (ulong)NextU32() * rngP1;
+                uint l = (uint)m;
+                if (l < rngP1)
+                {
+                    uint t = (uint)(0UL - rngP1) % rngP1;
+                    while (l < t)
+                    {
+                        m = (ulong)NextU32() * rngP1;
+                        l = (uint)m;
+                    }
+                }
+                result[k] = (int)(m >> 32);
+            }
+            return result;
         }
-        double l = Math.Sqrt(vx * vx + vy * vy);
-        if (l < 1e-12)
-        {
-            vx = 1;
-            vy = 0;
-            l = 1;
-        }
-        return (new Point(mx, my), new Point(vx / l, vy / l));
     }
 
     private static Point? Intersect(Point p, Point d, Point q, Point e)

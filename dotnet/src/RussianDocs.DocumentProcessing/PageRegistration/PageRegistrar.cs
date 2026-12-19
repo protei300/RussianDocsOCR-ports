@@ -46,6 +46,16 @@ public sealed class PageRegistrar : IDisposable
     private const int GoodCoarseInliers = 20;
     private const double PageMarginFrac = 0.03;
 
+    // Fast quad-first cascade for unclipped two-page passport spreads (page_registration.py).
+    private const double QuadFastScale = 0.75;
+    private const int QuadFastBudget = 2500;
+    private const int QuadFastMinInliers = 12;
+    private const int QuadFastGoodInliers = 24;
+    private const double QuadFastRadiusFull = 90.0;
+    private const double QuadFastReprojFull = 3.0;
+    private const double QuadFastMinIou = 0.70;
+    private const double QuadFastMaxCornerShift = 130.0;
+
     private static readonly double[] RefineReprojPx = [3.0, 2.0];
     private static readonly double[] RefineRadiusPx = [45.0, 15.0];
     private static readonly double[] ChainRadiusPx = [90.0, 15.0];
@@ -66,6 +76,10 @@ public sealed class PageRegistrar : IDisposable
     private readonly int _refitRounds;
     private readonly BFMatcher _matcher;
     private readonly List<(string Name, List<PageTemplate> Refs)> _pages = [];
+    private QuadFastCtx? _quadFastCtx;
+
+    private sealed record ScaledRef(PageTemplate Tpl, Mat Desc, Point[] Pts);
+    private sealed record QuadFastCtx(int Hw, int Hh, Point[] Corners, List<(string Name, List<ScaledRef> Refs)> Pages);
 
     public int PageW { get; }
     public int PageH { get; }
@@ -145,6 +159,17 @@ public sealed class PageRegistrar : IDisposable
 
     public void Dispose()
     {
+        if (_quadFastCtx is not null)
+        {
+            foreach ((string _, List<ScaledRef> srefs) in _quadFastCtx.Pages)
+            {
+                foreach (ScaledRef sr in srefs)
+                {
+                    sr.Desc.Dispose();
+                }
+            }
+            _quadFastCtx = null;
+        }
         foreach ((string _, List<PageTemplate> refs) in _pages)
         {
             foreach (PageTemplate t in refs)
@@ -154,6 +179,266 @@ public sealed class PageRegistrar : IDisposable
         }
         _sift.Dispose();
         _matcher.Dispose();
+    }
+
+    // ------------------------------------------------------------------ quad-first cascade
+
+    private QuadFastCtx GetQuadFastCtx()
+    {
+        if (_quadFastCtx is not null)
+        {
+            return _quadFastCtx;
+        }
+        double scale = QuadFastScale;
+        int hw = PyNum.RoundHalfEvenToInt(PageW * scale);
+        int hh = PyNum.RoundHalfEvenToInt(PageH * scale);
+        Point[] corners = [new(0, 0), new(hw, 0), new(hw, hh), new(0, hh)];
+        var pagesS = new List<(string Name, List<ScaledRef> Refs)>(_pages.Count);
+        foreach ((string pname, List<PageTemplate> refs) in _pages)
+        {
+            var srefs = new List<ScaledRef>(refs.Count);
+            foreach (PageTemplate tpl in refs)
+            {
+                using var hg = new Mat();
+                using var hm = new Mat();
+                Cv2.Resize(tpl.Gray, hg, new Size(hw, hh), 0, 0, InterpolationFlags.Area);
+                Cv2.Resize(tpl.Mask, hm, new Size(hw, hh), 0, 0, InterpolationFlags.Nearest);
+                (KeyPoint[] kps, Mat desc) = SiftFeatures.Detect(_sift, hg, hm, QuadFastBudget);
+                Point[] pts = [.. kps.Select(k => new Point(k.Pt.X, k.Pt.Y))];
+                srefs.Add(new ScaledRef(tpl, desc, pts));
+            }
+            pagesS.Add((pname, srefs));
+        }
+        _quadFastCtx = new QuadFastCtx(hw, hh, corners, pagesS);
+        return _quadFastCtx;
+    }
+
+    private static float MedianFloat(List<float> values)
+    {
+        if (values.Count == 0)
+        {
+            return 0f;
+        }
+        float[] s = [.. values];
+        Array.Sort(s);
+        int n = s.Length;
+        return n % 2 == 1 ? s[n / 2] : 0.5f * (s[n / 2 - 1] + s[n / 2]);
+    }
+
+    private MatchResult MatchScaled(Mat? tdesc, Point[] tpts, Point[] kp, Mat? desc,
+        double radius, double reproj)
+    {
+        if (tdesc is null || desc is null || desc.Rows < 8 || tdesc.Rows < 8)
+        {
+            return new MatchResult(null, 0, null, false);
+        }
+        DMatch[][] knn = _matcher.KnnMatch(tdesc, desc, 2);
+        var srcPhoto = new List<Point>();
+        var dstTpl = new List<Point>();
+        for (int i = 0; i < knn.Length; i++)
+        {
+            if (knn[i].Length != 2)
+            {
+                continue;
+            }
+            if (knn[i][0].Distance < RatioTest * knn[i][1].Distance)
+            {
+                srcPhoto.Add(kp[knn[i][0].TrainIdx]);
+                dstTpl.Add(tpts[knn[i][0].QueryIdx]);
+            }
+        }
+        if (srcPhoto.Count < 8)
+        {
+            return new MatchResult(null, srcPhoto.Count, null, false);
+        }
+
+        int n = srcPhoto.Count;
+        var dispX = new float[n];
+        var dispY = new float[n];
+        var roughX = new List<float>();
+        var roughY = new List<float>();
+        double roughLimit = 2.5 * radius;
+        for (int i = 0; i < n; i++)
+        {
+            float dx = (float)srcPhoto[i].X - (float)dstTpl[i].X;
+            float dy = (float)srcPhoto[i].Y - (float)dstTpl[i].Y;
+            dispX[i] = dx;
+            dispY[i] = dy;
+            if (MathF.Sqrt(dx * dx + dy * dy) < roughLimit)
+            {
+                roughX.Add(dx);
+                roughY.Add(dy);
+            }
+        }
+        if (roughX.Count >= 6)
+        {
+            float mx = MedianFloat(roughX), my = MedianFloat(roughY);
+            for (int i = 0; i < n; i++)
+            {
+                dispX[i] -= mx;
+                dispY[i] -= my;
+            }
+        }
+        var keptSrc = new List<Point>();
+        var keptDst = new List<Point>();
+        for (int i = 0; i < n; i++)
+        {
+            if (MathF.Sqrt(dispX[i] * dispX[i] + dispY[i] * dispY[i]) < radius)
+            {
+                keptSrc.Add(srcPhoto[i]);
+                keptDst.Add(dstTpl[i]);
+            }
+        }
+        if (keptSrc.Count < 8)
+        {
+            return new MatchResult(null, keptSrc.Count, null, false);
+        }
+
+        (double[,]? h, bool[] inlierMask, bool ok) = Homography.FindMagsac(
+            keptSrc, keptDst, reproj, maxIters: 5000, confidence: 0.999);
+        if (!ok || h is null)
+        {
+            return new MatchResult(null, 0, null, false);
+        }
+        var inl = new List<Point>();
+        for (int i = 0; i < inlierMask.Length; i++)
+        {
+            if (inlierMask[i])
+            {
+                inl.Add(keptDst[i]);
+            }
+        }
+        return new MatchResult(h, inl.Count, [.. inl], true);
+    }
+
+    internal List<PageRegistrationResult>? TryQuadFirst(Image imgRgb, IReadOnlyList<Point[]> quads)
+    {
+        using Image gray = Io.ToGray(imgRgb);
+        return TryQuadFirst(gray.Mat, quads);
+    }
+
+    /// <summary>
+    /// Confirm two unclipped Borders quads directly at 0.75x canonical scale. Port of
+    /// <c>PageRegistrar._try_quad_first</c>. Returns null to fall back to full <see cref="Register"/>.
+    /// </summary>
+    private List<PageRegistrationResult>? TryQuadFirst(Mat gray, IReadOnlyList<Point[]> quads)
+    {
+        if (_pages.Count != 2 || quads.Count != 2 || _refitRounds > 0)
+        {
+            return null;
+        }
+        int hImg = gray.Rows, wImg = gray.Cols;
+        var ordered = new List<(int Qi, Point[] Quad)>(2);
+        for (int qi = 0; qi < quads.Count; qi++)
+        {
+            Point[] q = [.. quads[qi].Select(p => new Point((float)p.X, (float)p.Y))];
+            bool clipped = q.Any(p => p.X <= 1 || p.Y <= 1 || p.X >= wImg - 2 || p.Y >= hImg - 2);
+            if (clipped)
+            {
+                return null;
+            }
+            Point[] qOrd = Geometry.OrderPoints(q) ?? q;
+            ordered.Add((qi, qOrd));
+        }
+        ordered.Sort((a, b) => a.Quad.Average(p => (float)p.Y).CompareTo(b.Quad.Average(p => (float)p.Y)));
+
+        double scale = QuadFastScale;
+        QuadFastCtx ctx = GetQuadFastCtx();
+        double[,] sInv = { { 1.0 / scale, 0, 0 }, { 0, 1.0 / scale, 0 }, { 0, 0, 1.0 } };
+        double radius = QuadFastRadiusFull * scale;
+        double reproj = QuadFastReprojFull * scale;
+        double minSpread = MinSpreadPx * scale;
+        Point2f[] cornersF32 = [.. ctx.Corners.Select(p => new Point2f((float)p.X, (float)p.Y))];
+
+        var results = new List<PageRegistrationResult>(2);
+        for (int ti = 0; ti < 2; ti++)
+        {
+            (int qi, Point[] qOrd) = ordered[ti];
+            (string pname, List<ScaledRef> srefs) = ctx.Pages[ti];
+            double[,]? hq = Homography.Solve4(qOrd, ctx.Corners);
+            if (hq is null)
+            {
+                return null;
+            }
+            using var patch = new Mat();
+            using (Mat hqMat = Homography.ToMat(hq))
+            {
+                Cv2.WarpPerspective(gray, patch, hqMat, new Size(ctx.Hw, ctx.Hh),
+                    InterpolationFlags.Linear, BorderTypes.Replicate);
+            }
+            (KeyPoint[] kps, Mat descriptors) = SiftFeatures.Detect(_sift, patch, null, QuadFastBudget);
+            using Mat desc = descriptors;
+            Point[] kp = [.. kps.Select(k => new Point(k.Pt.X, k.Pt.Y))];
+
+            (int Inl, double[,] HFull, int RefIdx, Point[] QuadFull)? best = null;
+            for (int rIdx = 0; rIdx < srefs.Count; rIdx++)
+            {
+                ScaledRef sref = srefs[rIdx];
+                MatchResult m = MatchScaled(sref.Desc, sref.Pts, kp, desc, radius, reproj);
+                if (!m.Ok || m.H is null || m.Inliers < QuadFastMinInliers || m.Pts is not { Length: >= 4 })
+                {
+                    continue;
+                }
+                if (!SpreadOk(m.Pts, minSpread))
+                {
+                    continue;
+                }
+                double[,]? hResInv = Homography.Invert(m.H);
+                if (hResInv is null)
+                {
+                    continue;
+                }
+                Point2f[] mc;
+                using (Mat hResInvMat = Homography.ToMat(hResInv))
+                {
+                    mc = Cv2.PerspectiveTransform(cornersF32, hResInvMat);
+                }
+                if (mc.Any(p => float.IsNaN(p.X) || float.IsInfinity(p.X) || float.IsNaN(p.Y) || float.IsInfinity(p.Y)))
+                {
+                    continue;
+                }
+                float maxShift = 0f;
+                for (int c = 0; c < 4; c++)
+                {
+                    float dx = mc[c].X - cornersF32[c].X;
+                    float dy = mc[c].Y - cornersF32[c].Y;
+                    float d = MathF.Sqrt(dx * dx + dy * dy);
+                    if (d > maxShift)
+                    {
+                        maxShift = d;
+                    }
+                }
+                if (maxShift / scale > QuadFastMaxCornerShift)
+                {
+                    continue;
+                }
+                double[,] hFull = Homography.Multiply(Homography.Multiply(sInv, m.H), hq);
+                Point[]? quadFull = sref.Tpl.QuadInImage(hFull);
+                if (!SaneQuad(quadFull, wImg, hImg, Contours.ContourArea(qOrd)))
+                {
+                    continue;
+                }
+                if (QuadIou(qOrd, quadFull!) < QuadFastMinIou)
+                {
+                    continue;
+                }
+                if (best is null || m.Inliers > best.Value.Inl)
+                {
+                    best = (m.Inliers, hFull, rIdx, quadFull!);
+                }
+                if (m.Inliers >= QuadFastGoodInliers)
+                {
+                    break;
+                }
+            }
+            if (best is null)
+            {
+                return null;
+            }
+            results.Add(new PageRegistrationResult(
+                pname, best.Value.HFull, best.Value.Inl, $"quadfast{qi}", best.Value.QuadFull, best.Value.RefIdx));
+        }
+        return results;
     }
 
     // ------------------------------------------------------------------ matching
@@ -503,11 +788,16 @@ public sealed class PageRegistrar : IDisposable
     public List<PageRegistrationResult> Register(Image imgRgb, IReadOnlyList<Point[]>? quads = null)
     {
         using Image gray = Io.ToGray(imgRgb);
+        Point[][] quadArr = [.. (quads ?? [])];
+        List<PageRegistrationResult>? fast = TryQuadFirst(gray.Mat, quadArr);
+        if (fast is not null)
+        {
+            return fast;
+        }
         (KeyPoint[] kps, Mat descriptors) = SiftFeatures.Detect(_sift, gray.Mat, null, _nfeatures);
         using Mat desc = descriptors;
         Point[] kp = [.. kps.Select(k => new Point(k.Pt.X, k.Pt.Y))];
 
-        Point[][] quadArr = [.. (quads ?? [])];
         var quadFeats = new (Point[] Kp, Mat? Desc)[quadArr.Length];
         for (int i = 0; i < quadArr.Length; i++)
         {
@@ -1069,11 +1359,16 @@ public sealed class PageTemplate : IDisposable
     public Point[] Corners { get; }
 
     private Mat? _gray;
+    private Mat? _mask;
 
-    private PageTemplate(string name, Mat gray, Point[] kp, Mat desc)
+    internal Mat Gray => _gray ?? throw new ObjectDisposedException(nameof(PageTemplate));
+    internal Mat Mask => _mask ?? throw new ObjectDisposedException(nameof(PageTemplate));
+
+    private PageTemplate(string name, Mat gray, Mat mask, Point[] kp, Mat desc)
     {
         Name = name;
         _gray = gray;
+        _mask = mask;
         Width = gray.Cols;
         Height = gray.Rows;
         KeyPoints = kp;
@@ -1092,12 +1387,21 @@ public sealed class PageTemplate : IDisposable
             gray.Dispose();
             throw new FileNotFoundException("page_registration: template mask not found", maskPath);
         }
-        using var mask = new Mat();
-        Cv2.Threshold(maskGray, mask, 127, 255, ThresholdTypes.Binary);
+        var mask = new Mat();
+        try
+        {
+            Cv2.Threshold(maskGray, mask, 127, 255, ThresholdTypes.Binary);
 
-        (KeyPoint[] kps, Mat descriptors) = SiftFeatures.Detect(sift, gray, mask, budget);
-        Point[] kp = [.. kps.Select(k => new Point(k.Pt.X, k.Pt.Y))];
-        return new PageTemplate(name, gray, kp, descriptors);
+            (KeyPoint[] kps, Mat descriptors) = SiftFeatures.Detect(sift, gray, mask, budget);
+            Point[] kp = [.. kps.Select(k => new Point(k.Pt.X, k.Pt.Y))];
+            return new PageTemplate(name, gray, mask, kp, descriptors);
+        }
+        catch
+        {
+            mask.Dispose();
+            gray.Dispose();
+            throw;
+        }
     }
 
     /// <summary>Page corners mapped back into the photo. Port of <c>PageTemplate.quad_in_image</c>
@@ -1118,6 +1422,8 @@ public sealed class PageTemplate : IDisposable
     {
         _gray?.Dispose();
         _gray = null;
+        _mask?.Dispose();
+        _mask = null;
         Descriptors.Dispose();
     }
 }

@@ -37,6 +37,7 @@ import net.russiandocs.docproc.modules.TextFieldsDetector
 import net.russiandocs.docproc.modules.WordsDetector
 import net.russiandocs.docproc.modules.closeAllFields
 import net.russiandocs.docproc.modules.Spoofing
+import net.russiandocs.docproc.modules.Tiles
 import net.russiandocs.docproc.geometry.Chain
 import net.russiandocs.docproc.geometry.FieldFrame
 import net.russiandocs.docproc.geometry.Offset
@@ -394,8 +395,14 @@ public class Recognizer(
     private var _cyrillic: OcrEngine? = null
     private var _cyrillicSupportsSpace: Boolean? = null
     private var _latin: OcrEngine? = null
+    private var _latinSupportsSpace: Boolean? = null
     private var _pageRegistrar: PageRegistrar? = null
     private val cardRegistrars = HashMap<String, PageRegistrar?>()
+
+    // Quality models are tiny (~0.39M params) and execute concurrently: capping them to 1 intra-op
+    // thread on CPU prevents thread oversubscription (mirrors `qual_threads = 1 if device == 'cpu'`).
+    private val qualityThreads: Int
+        get() = if (device == Device.CPU) 1 else intraOpThreads
 
     private fun hasModuleFiles(module: String): Boolean {
         val dir = runCatching { File(ModelPaths.resolve(root, paths, module), "ONNX") }.getOrNull() ?: return false
@@ -405,12 +412,12 @@ public class Recognizer(
     private fun docTypeAngles(): DocTypeAngles =
         _docTypeAngles ?: DocTypeAngles(root, paths, device, intraOpThreads).also { _docTypeAngles = it }
 
-    private fun glare(): Glare = _glare ?: Glare(root, paths, device, intraOpThreads).also { _glare = it }
-    private fun blur(): Blur = _blur ?: Blur(root, paths, device, intraOpThreads).also { _blur = it }
+    private fun glare(): Glare = _glare ?: Glare(root, paths, device, qualityThreads).also { _glare = it }
+    private fun blur(): Blur = _blur ?: Blur(root, paths, device, qualityThreads).also { _blur = it }
     private fun printSpoofing(): Spoofing =
-        _printSpoofing ?: Spoofing.print(root, paths, device, intraOpThreads).also { _printSpoofing = it }
+        _printSpoofing ?: Spoofing.print(root, paths, device, qualityThreads).also { _printSpoofing = it }
     private fun lcdSpoofing(): Spoofing =
-        _lcdSpoofing ?: Spoofing.lcd(root, paths, device, intraOpThreads).also { _lcdSpoofing = it }
+        _lcdSpoofing ?: Spoofing.lcd(root, paths, device, qualityThreads).also { _lcdSpoofing = it }
     private fun words(): WordsDetector =
         _words ?: WordsDetector(root, paths, device, intraOpThreads).also { _words = it }
     private fun cyrillic(): OcrEngine =
@@ -434,8 +441,28 @@ public class Recognizer(
         _cyrillicSupportsSpace = supported
         return supported
     }
+
+    /**
+     * Whether the configured Latin OCR model has `' '` in its alphabet (models-v19 `accurate` v3.3+).
+     * Reads `model.json` directly when the ONNX session is not yet open (e.g. under [SessionPolicy.STAGED]).
+     */
+    private fun latinSupportsSpace(): Boolean {
+        _latinSupportsSpace?.let { return it }
+        _latin?.let { return it.supportsSpace.also { s -> _latinSupportsSpace = s } }
+        val configKey = if (ocrTier == OcrTier.ACCURATE) "OCRLatinAccurate" else "OCRLatinFast"
+        val supported = runCatching {
+            val dir = File(ModelPaths.resolve(root, paths, configKey), "ONNX").path
+            ModelConfig.load(dir).outputs.firstOrNull()?.alphabet?.contains(' ') == true
+        }.getOrDefault(false)
+        _latinSupportsSpace = supported
+        return supported
+    }
+
     private fun latin(): OcrEngine =
-        _latin ?: OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier).also { _latin = it }
+        _latin ?: OcrEngine.latin(root, paths, Device.CPU, intraOpThreads, ocrTier).also {
+            _latin = it
+            _latinSupportsSpace = it.supportsSpace
+        }
     private fun pageRegistrar(): PageRegistrar =
         _pageRegistrar ?: PageRegistrar().also { _pageRegistrar = it }
 
@@ -986,7 +1013,10 @@ public class Recognizer(
 
                 val splitStart = System.nanoTime()
                 val cyrSupportsSpace = cyrillicSupportsSpace()
-                val split = withWords { w -> SplitWords.run(fields, ocrOptions, w, bareType, cyrSupportsSpace) }
+                val latSupportsSpace = latinSupportsSpace()
+                val split = withWords { w ->
+                    SplitWords.run(fields, ocrOptions, w, bareType, cyrSupportsSpace, latSupportsSpace)
+                }
                 val fieldWords = split.fields
                 results.wordsFallback = split.fallback
                 results.wordsNoInk = split.noInk
@@ -1179,25 +1209,29 @@ public class Recognizer(
     ): Map<String, String> {
         val groupStart = System.nanoTime()
 
+        // Share the 896x512 resize + RGB->BGR flip + 28-tile packing between Glare and Blur
+        // (port of `pipeline/quality.py`).
+        val sharedTiles = Tiles.prepare(image)
+
         val labels = if (sessionPolicy == SessionPolicy.STAGED) {
             listOf(
-                Glare(root, paths, device, intraOpThreads).use { it.predict(image).first },
-                Blur(root, paths, device, intraOpThreads).use { it.predict(image).first },
-                Spoofing.print(root, paths, device, intraOpThreads).use { it.predict(image).first },
-                Spoofing.lcd(root, paths, device, intraOpThreads).use { it.predict(image).first },
+                Glare(root, paths, device, qualityThreads).use { it.predictFromTiles(sharedTiles, image).first },
+                Blur(root, paths, device, qualityThreads).use { it.predictFromTiles(sharedTiles, image).first },
+                Spoofing.print(root, paths, device, qualityThreads).use { it.predict(image).first },
+                Spoofing.lcd(root, paths, device, qualityThreads).use { it.predict(image).first },
             )
         } else if (sequentialQuality) {
             listOf(
-                glare().predict(image).first,
-                blur().predict(image).first,
+                glare().predictFromTiles(sharedTiles, image).first,
+                blur().predictFromTiles(sharedTiles, image).first,
                 printSpoofing().predict(image).first,
                 lcdSpoofing().predict(image).first,
             )
         } else {
             Parallel.run(
                 listOf(
-                    { glare().predict(image).first },
-                    { blur().predict(image).first },
+                    { glare().predictFromTiles(sharedTiles, image).first },
+                    { blur().predictFromTiles(sharedTiles, image).first },
                     { printSpoofing().predict(image).first },
                     { lcdSpoofing().predict(image).first },
                 ),

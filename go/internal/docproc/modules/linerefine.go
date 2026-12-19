@@ -117,17 +117,29 @@ func profileTilt(region imaging.Image) (float64, float64) {
 	if w2 != w || h2 != h {
 		return 0, 0
 	}
+	for i, v := range ink {
+		if v > 0 {
+			ink[i] = 1
+		}
+	}
 	inkImg, err := imaging.NewGrayFromBytes(ink, w, h)
 	if err != nil {
 		return 0, 0
 	}
 	defer inkImg.Close()
-	validImg := imaging.NewGrayFilled(h, w, 255)
+	validImg := imaging.NewGrayFilled(h, w, 1)
 	defer validImg.Close()
+
+	angleCache := map[int64]float64{}
 
 	score := func(angles []float64) []float64 {
 		out := make([]float64, len(angles))
 		for i, a := range angles {
+			key := int64(math.Round(a * 1e6))
+			if hit, ok := angleCache[key]; ok {
+				out[i] = hit
+				continue
+			}
 			rot := imaging.RotateNearestZero(inkImg, a)
 			cnt := imaging.RotateNearestZero(validImg, a)
 			inkSum, errI := imaging.RowSums(rot)
@@ -135,6 +147,7 @@ func profileTilt(region imaging.Image) (float64, float64) {
 			rot.Close()
 			cnt.Close()
 			if errI != nil || errC != nil {
+				angleCache[key] = 0
 				out[i] = 0
 				continue
 			}
@@ -146,7 +159,7 @@ func profileTilt(region imaging.Image) (float64, float64) {
 			}
 			var prof []float64
 			for r := range cntSum {
-				if enoughValid(cntSum[r]/255, cmax/255) { // counts of pixels (the images hold 0 / 255)
+				if enoughValid(cntSum[r], cmax) {
 					denom := cntSum[r]
 					if denom < 1 {
 						denom = 1
@@ -154,9 +167,12 @@ func profileTilt(region imaging.Image) (float64, float64) {
 					prof = append(prof, float64(inkSum[r])/float64(denom))
 				}
 			}
+			val := 0.0
 			if len(prof) > 2 {
-				out[i] = varianceF64(prof)
+				val = varianceF64(prof)
 			}
+			angleCache[key] = val
+			out[i] = val
 		}
 		return out
 	}

@@ -74,7 +74,7 @@ public class SplitResult(
      */
     public val kept: List<KeptField> = emptyList(),
     /**
-     * Pure-Cyrillic multi-word fields that skipped [WordsDetector] so a space-capable Cyrillic OCR engine
+     * Multi-word fields that skipped [WordsDetector] so a space-capable OCR engine (Cyrillic or Latin)
      * can read each line whole (`Pipeline._whole_line_fields`).
      */
     public val wholeLineFields: Set<String> = emptySet(),
@@ -113,10 +113,13 @@ public object SplitWords {
      * Pure-Cyrillic multi-word fields read whole by space-capable `OCRCyrillic` (with space), bypassing
      * [WordsDetector]. Port of `FieldsStage._whole_line_ru_fields`.
      *
-     * Exclusions by construction:
-     * - `SNILS`: word-index parity selects the engine per word.
+     * SNILS: when `OCRCyrillic` supports space, all SNILS `neededSplit` fields (including worded dates
+     * and `Licence_number`) are read whole by `OCRCyrillic`. Legacy fast tier (without space) keeps the
+     * word-index parity routing.
+     *
+     * Exclusions on other doc types:
      * - `enFields` / mixed-script fields.
-     * - `Licence_number`: wide digit groups & BIRTHCERT Roman-series resolver.
+     * - `Licence_number`: wide digit groups (EXTPASSPORT) & BIRTHCERT Roman-series resolver.
      * - `BIRTHCERT` date fields: dotted underline blanks & `RereadDates`.
      */
     public fun wholeLineRuFields(
@@ -128,16 +131,44 @@ public object SplitWords {
             return emptySet()
         }
         val dt = docType.uppercase(Locale.ROOT)
+        val splitSet = options.neededSplit.toSet()
         if (dt.startsWith("SNILS")) {
-            return emptySet()
+            return splitSet
         }
         val enSet = options.enFields.toSet()
-        val splitSet = options.neededSplit.toSet()
         val elig = options.ruFields.asSequence()
             .filter { it in splitSet && it !in enSet && it != "Licence_number" }
             .toMutableSet()
         if ("BIRTHCERT" in dt) {
             elig.removeAll { it.lowercase(Locale.ROOT).contains("date") }
+        }
+        return elig
+    }
+
+    /**
+     * Pure-Latin multi-word fields read whole by space-capable `OCRLatin` (with space), bypassing
+     * [WordsDetector]. Port of `FieldsStage._whole_line_en_fields`.
+     *
+     * Covers `Birth_place_en`, `Living_region_en`, `Middle_name_en`, `Driver_class`, `Vehicle_make_en`
+     * across DL / EXTPASSPORT / STS, plus DL `Licence_number` (`'99 12 345678'`).
+     */
+    public fun wholeLineEnFields(
+        options: OcrOptions,
+        docType: String,
+        latinSupportsSpace: Boolean,
+    ): Set<String> {
+        if (!latinSupportsSpace) {
+            return emptySet()
+        }
+        val dt = docType.uppercase(Locale.ROOT)
+        val enSet = options.enFields.toSet()
+        val ruSet = options.ruFields.toSet()
+        val splitSet = options.neededSplit.toSet()
+        val elig = enSet.asSequence()
+            .filter { it in splitSet && it !in ruSet && it != "Licence_number" }
+            .toMutableSet()
+        if (dt.startsWith("DL") && "Licence_number" in enSet && "Licence_number" in splitSet) {
+            elig.add("Licence_number")
         }
         return elig
     }
@@ -161,7 +192,8 @@ public object SplitWords {
         words: WordsDetector,
         docType: String,
         cyrillicSupportsSpace: Boolean = false,
-    ): SplitResult = run(fields, options, docType, cyrillicSupportsSpace) { patch ->
+        latinSupportsSpace: Boolean = false,
+    ): SplitResult = run(fields, options, docType, cyrillicSupportsSpace, latinSupportsSpace) { patch ->
         words.predictTransform(patch)
     }
 
@@ -174,6 +206,7 @@ public object SplitWords {
         options: OcrOptions,
         docType: String,
         cyrillicSupportsSpace: Boolean = false,
+        latinSupportsSpace: Boolean = false,
         splitLine: (Image) -> Pair<List<Box>, List<Image>>,
     ): SplitResult {
         val drop = duplicateFieldIndices(fields) + pairedDuplicateIndices(fields.map { it.box })
@@ -187,9 +220,11 @@ public object SplitWords {
         // which keeps two boxes sharing a centre in detection order — as Python's sort does.
         kept = kept.sortedBy { (fields[it].box.y1 + fields[it].box.y2) / 2 }
         val wholeRu = wholeLineRuFields(options, docType, cyrillicSupportsSpace)
+        val wholeEn = wholeLineEnFields(options, docType, latinSupportsSpace)
+        val wholeAll = wholeRu + wholeEn
         val splitIndices = kept.filter {
             val label = fields[it].box.label
-            options.needsSplit(label) && label !in wholeRu
+            options.needsSplit(label) && label !in wholeAll
         }
 
         // Splitting runs CONCURRENTLY across fields, one task each. Results are collected POSITIONALLY —
@@ -316,7 +351,7 @@ public object SplitWords {
                 position[label] = output.size
                 output += FieldWords(label, patches, mutableListOf(boxes), mutableListOf(patches.size))
             }
-            return SplitResult(output, fallback, noInk, dateLines, keptFields, wholeRu)
+            return SplitResult(output, fallback, noInk, dateLines, keptFields, wholeAll)
         } catch (e: Throwable) {
             closeAll(output)
             throw e

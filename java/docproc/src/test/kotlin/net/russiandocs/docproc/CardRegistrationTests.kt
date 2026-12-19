@@ -18,6 +18,8 @@ import kotlin.math.hypot
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -132,6 +134,84 @@ class CardRegistrationTests {
             val img = Imgcodecs.imread(f.path, Imgcodecs.IMREAD_UNCHANGED)
             assertEquals(1, img.channels(), f.name)
             img.release()
+        }
+    }
+
+    @Test
+    fun pageRegistrarQuadFirstGuardsAndCleanSpread() {
+        val w = 1200
+        val h = 1500
+        val topQuad = arrayOf(Pt(100.0, 50.0), Pt(1100.0, 60.0), Pt(1090.0, 730.0), Pt(110.0, 720.0))
+        val botQuad = arrayOf(Pt(110.0, 760.0), Pt(1090.0, 770.0), Pt(1100.0, 1440.0), Pt(100.0, 1430.0))
+        val clippedQuad = arrayOf(Pt(0.5, 50.0), Pt(1100.0, 60.0), Pt(1090.0, 730.0), Pt(110.0, 720.0))
+
+        // Guard 1: single-page registrar rejects quad-first immediately.
+        PageRegistrar("STS_2019").use { sts ->
+            val blank = Mat(h, w, CvType.CV_8UC1, Scalar(128.0))
+            try {
+                assertNull(sts.tryQuadFirst(blank, listOf(topQuad, botQuad)))
+            } finally {
+                blank.release()
+            }
+        }
+
+        // Guard 2: refitRounds > 0 rejects quad-first immediately.
+        PageRegistrar("INTPASSPORT", refitRounds = 1).use { refitReg ->
+            val blank = Mat(h, w, CvType.CV_8UC1, Scalar(128.0))
+            try {
+                assertNull(refitReg.tryQuadFirst(blank, listOf(topQuad, botQuad)))
+            } finally {
+                blank.release()
+            }
+        }
+
+        // Guard 3 & 4 & 5: wrong quad count, clipped quad, blank image, and clean two-page spread.
+        PageRegistrar("INTPASSPORT").use { reg ->
+            val blank = Mat(h, w, CvType.CV_8UC1, Scalar(128.0))
+            try {
+                assertNull(reg.tryQuadFirst(blank, emptyList()))
+                assertNull(reg.tryQuadFirst(blank, listOf(topQuad)))
+                assertNull(reg.tryQuadFirst(blank, listOf(clippedQuad, botQuad)))
+                assertNull(reg.tryQuadFirst(blank, listOf(topQuad, botQuad)))
+            } finally {
+                blank.release()
+            }
+
+            // Build a synthetic unclipped 2-page passport spread from the two canonical templates.
+            val spread = Mat(h, w, CvType.CV_8UC1, Scalar(90.0))
+            val quads = listOf(topQuad, botQuad)
+            try {
+                for (ti in 0 until 2) {
+                    val tplGray = reg.pages[ti].second[0].gray
+                    val src = MatOfPoint2f(
+                        CvPoint(0.0, 0.0), CvPoint(tplGray.cols().toDouble(), 0.0),
+                        CvPoint(tplGray.cols().toDouble(), tplGray.rows().toDouble()), CvPoint(0.0, tplGray.rows().toDouble()),
+                    )
+                    val dst = MatOfPoint2f(*quads[ti].map { CvPoint(it.x, it.y) }.toTypedArray())
+                    val m = Imgproc.getPerspectiveTransform(src, dst)
+                    val warped = Mat()
+                    val ones = Mat(tplGray.rows(), tplGray.cols(), CvType.CV_8UC1, Scalar(255.0))
+                    val mask = Mat()
+                    Imgproc.warpPerspective(tplGray, warped, m, Size(w.toDouble(), h.toDouble()), Imgproc.INTER_LINEAR)
+                    Imgproc.warpPerspective(ones, mask, m, Size(w.toDouble(), h.toDouble()))
+                    warped.copyTo(spread, mask)
+                    listOf(src, dst, m, warped, ones, mask).forEach { it.release() }
+                }
+                val fast = reg.tryQuadFirst(spread, quads)
+                assertNotNull(fast, "clean unclipped two-page spread should pass quad-first cascade")
+                assertEquals(2, fast.size)
+                for (ti in 0 until 2) {
+                    assertTrue(fast[ti].ok)
+                    assertTrue(fast[ti].method.startsWith("quadfast"), "got ${fast[ti].method}")
+                    assertTrue(fast[ti].inliers >= PageRegistrar.QUAD_FAST_MIN_INLIERS)
+                    val err = fast[ti].quad!!.indices.maxOf {
+                        hypot(fast[ti].quad!![it].x - quads[ti][it].x, fast[ti].quad!![it].y - quads[ti][it].y)
+                    }
+                    assertTrue(err < 4.0, "page $ti corners off by $err px")
+                }
+            } finally {
+                spread.release()
+            }
         }
     }
 }

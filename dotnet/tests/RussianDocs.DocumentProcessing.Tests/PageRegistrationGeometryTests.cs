@@ -1,5 +1,10 @@
+using OpenCvSharp;
+using RussianDocs.DocumentProcessing.Config;
 using RussianDocs.DocumentProcessing.Imaging;
+using RussianDocs.DocumentProcessing.Modules;
 using RussianDocs.DocumentProcessing.PageRegistration;
+using RussianDocs.DocumentProcessing.Tensors;
+using Point = RussianDocs.DocumentProcessing.Imaging.Point;
 
 namespace RussianDocs.DocumentProcessing.Tests;
 
@@ -62,6 +67,116 @@ public class PageRegistrationGeometryTests
                 "regQuad visibly overlaps quad0 (both span roughly the same photo region)");
             Assert.That(PageRegistrar.QuadIou(quad1, regQuad), Is.EqualTo(0.0).Within(1e-9),
                 "regQuad and quad1 are disjoint (opposite halves of the photo)");
+        });
+    }
+
+    private static (Image Spread, Point[] Q0, Point[] Q1) MakeSyntheticPassportSpread(string root)
+    {
+        string dir = Path.Combine(root, "document_processing", "pipeline_modules",
+            "page_registration", "templates");
+        using Mat p2 = Cv2.ImRead(Path.Combine(dir, "intpassport_page2_a.png"), ImreadModes.Color);
+        using Mat p3 = Cv2.ImRead(Path.Combine(dir, "intpassport_page3_a.png"), ImreadModes.Color);
+        using Mat p2Rgb = new();
+        using Mat p3Rgb = new();
+        Cv2.CvtColor(p2, p2Rgb, ColorConversionCodes.BGR2RGB);
+        Cv2.CvtColor(p3, p3Rgb, ColorConversionCodes.BGR2RGB);
+
+        int pw = 700, ph = 493;
+        using Mat p2s = new();
+        using Mat p3s = new();
+        Cv2.Resize(p2Rgb, p2s, new Size(pw, ph), 0, 0, InterpolationFlags.Area);
+        Cv2.Resize(p3Rgb, p3s, new Size(pw, ph), 0, 0, InterpolationFlags.Area);
+
+        int padX = 120, padY = 80, gap = 24;
+        int canvasW = pw + 2 * padX;
+        int canvasH = 2 * ph + 2 * padY + gap;
+        var canvas = new Mat(canvasH, canvasW, MatType.CV_8UC3, new Scalar(80, 90, 100));
+        p2s.CopyTo(new Mat(canvas, new Rect(padX, padY, pw, ph)));
+        p3s.CopyTo(new Mat(canvas, new Rect(padX, padY + ph + gap, pw, ph)));
+
+        Point[] q0 = [new(padX, padY), new(padX + pw, padY), new(padX + pw, padY + ph), new(padX, padY + ph)];
+        Point[] q1 =
+        [
+            new(padX, padY + ph + gap),
+            new(padX + pw, padY + ph + gap),
+            new(padX + pw, padY + 2 * ph + gap),
+            new(padX, padY + 2 * ph + gap),
+        ];
+        return (Image.Wrap(canvas), q0, q1);
+    }
+
+    [Test]
+    public void QuadFirst_AcceptsCleanSpread_AndRejectsClippedOversizedOrWrongCountQuads()
+    {
+        string root = ModelPaths.Root();
+        using var reg = new PageRegistrar(root, "INTPASSPORT");
+        (Image spread, Point[] q0, Point[] q1) = MakeSyntheticPassportSpread(root);
+        using (spread)
+        {
+            // Clean unclipped two-page spread -> fast cascade succeeds with quadfast* methods.
+            List<PageRegistrationResult>? fast = reg.TryQuadFirst(spread, [q0, q1]);
+            Assert.That(fast, Is.Not.Null);
+            Assert.Multiple(() =>
+            {
+                Assert.That(fast!.Count, Is.EqualTo(2));
+                Assert.That(fast.All(r => r.Ok && r.Method.StartsWith("quadfast", StringComparison.Ordinal)), Is.True);
+                Assert.That(PageRegistrar.QuadIou(q0, fast[0].Quad!), Is.GreaterThan(0.9));
+                Assert.That(PageRegistrar.QuadIou(q1, fast[1].Quad!), Is.GreaterThan(0.9));
+            });
+
+            // 1. Clipped quad touching frame border -> fast cascade declines (returns null).
+            Point[] clippedQ0 = [new(0, q0[0].Y), q0[1], q0[2], q0[3]];
+            Assert.That(reg.TryQuadFirst(spread, [clippedQ0, q1]), Is.Null);
+
+            // 2. Oversized quad (grown 45% around page 2, simulating scanner-lid capture) -> declines.
+            double cx = q0.Average(p => p.X), cy = q0.Average(p => p.Y);
+            Point[] wideQ0 =
+            [.. q0.Select(p => new Point(
+                Math.Clamp(cx + (p.X - cx) * 1.45, 3.0, spread.Width - 4.0),
+                Math.Clamp(cy + (p.Y - cy) * 1.45, 3.0, spread.Height - 4.0)))];
+            Assert.That(reg.TryQuadFirst(spread, [wideQ0, q1]), Is.Null);
+
+            // 3. Wrong quad count -> declines.
+            Assert.That(reg.TryQuadFirst(spread, [q0]), Is.Null);
+
+            // 4. Registrar with refitRounds > 0 -> declines.
+            using var refitReg = new PageRegistrar(root, "INTPASSPORT", refitRounds: 1);
+            Assert.That(refitReg.TryQuadFirst(spread, [q0, q1]), Is.Null);
+        }
+    }
+
+    [Test]
+    public void QualityTilesPrepare_Packs28TilesInColumnMajorOrder()
+    {
+        using Image img = Io.NewFilled(512, 896, 10, 20, 30);
+        // Mark tile (xStep=2, yStep=1) -> x in [256, 384), y in [128, 256) with RGB=(200, 150, 100)
+        Cv2.Rectangle(img.Mat, new Rect(256, 128, 128, 128), new Scalar(200, 150, 100), -1);
+
+        NdArray batch = Tiles.Prepare(img);
+        Assert.That(batch.Shape, Is.EqualTo(new[] { 28, 128, 128, 3 }));
+        // Column-major index: xStep * 4 + yStep = 2 * 4 + 1 = 9; RGB -> BGR swaps channels (100, 150, 200).
+        int tile9Offset = 9 * 128 * 128 * 3;
+        Assert.Multiple(() =>
+        {
+            Assert.That(batch.Data[tile9Offset], Is.EqualTo(100));
+            Assert.That(batch.Data[tile9Offset + 1], Is.EqualTo(150));
+            Assert.That(batch.Data[tile9Offset + 2], Is.EqualTo(200));
+            Assert.That(batch.Data[0], Is.EqualTo(30));
+            Assert.That(batch.Data[1], Is.EqualTo(20));
+            Assert.That(batch.Data[2], Is.EqualTo(10));
+        });
+    }
+
+    [Test]
+    public void NumPyPcg64_MatchesDefaultRngZeroBitExact()
+    {
+        var rng = new QuadFit.NumPyPcg64(0);
+        int[] first10 = rng.Integers(100, 10);
+        int[] next10 = rng.Integers(137, 10);
+        Assert.Multiple(() =>
+        {
+            Assert.That(first10, Is.EqualTo(new[] { 85, 63, 51, 26, 30, 4, 7, 1, 17, 81 }));
+            Assert.That(next10, Is.EqualTo(new[] { 88, 125, 68, 83, 132, 99, 86, 74, 76, 128 }));
         });
     }
 }

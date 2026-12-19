@@ -57,13 +57,13 @@ public class Session(
                 options.addCUDA(0)
             }
             if (intraOpThreads > 0) {
-                // Pinned for conformance runs; see the note on the CLI's IntraOpThreads.
+                // Pinned for conformance runs and capped to 1 for tiny quality classifiers on CPU.
                 options.setIntraOpNumThreads(intraOpThreads)
+                options.setInterOpNumThreads(1)
             }
             session = env.createSession(modelPath, options)
-        } catch (e: Throwable) {
+        } finally {
             options.close()
-            throw e
         }
 
         // LinkedHashMap iteration order is the declaration order the binding reports, and that is what

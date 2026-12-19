@@ -99,3 +99,49 @@ func TestSplitDocType(t *testing.T) {
 		}
 	}
 }
+
+// Verifies Wave 2.1 (SNILS whole-line routes all SNILS fields to cyr, legacy keeps parity)
+// and Wave 2.3 (INTPASSPORT numeric fields route to cyr while MRZ stays lat; STS_2019
+// Vehicle_make_ru routes to lat; DL whole-line Latin fields route to lat).
+func TestWordEngineRouting(t *testing.T) {
+	snils := MakeOcrOptions("SNILS")
+	intp := MakeOcrOptions("INTPASSPORT")
+	dl := MakeOcrOptions("DL")
+	sts := MakeOcrOptions("STS")
+
+	cases := []struct {
+		name      string
+		opts      OcrOptions
+		docType   string
+		year      string
+		field     string
+		wholeLine bool
+		wordIdx   int
+		want      string
+	}{
+		{"snils_whole_birth_date", snils, "SNILS", "1996", "Birth_date", true, 0, "cyr"},
+		{"snils_whole_issue_date", snils, "SNILS", "1996", "Issue_date", true, 0, "cyr"},
+		{"snils_whole_licence", snils, "SNILS", "1996", "Licence_number", true, 0, "cyr"},
+		{"snils_split_date_even", snils, "SNILS", "1996", "Birth_date", false, 0, "lat"},
+		{"snils_split_date_odd", snils, "SNILS", "1996", "Birth_date", false, 1, "cyr"},
+		{"snils_split_date_year", snils, "SNILS", "1996", "Birth_date", false, 2, "lat"},
+		{"intp_issue_date", intp, "INTPASSPORT", "2011", "Issue_date", false, 0, "cyr"},
+		{"intp_exp_date", intp, "INTPASSPORT", "2011", "Expiration_date", false, 0, "cyr"},
+		{"intp_birth_date", intp, "INTPASSPORT", "2011", "Birth_date", false, 0, "cyr"},
+		{"intp_org_code", intp, "INTPASSPORT", "2011", "Issue_organisation_code", false, 0, "cyr"},
+		{"intp_mrz", intp, "INTPASSPORT", "2011", "MRZ", false, 0, "lat"},
+		{"dl_driver_class_whole", dl, "DL", "2020", "Driver_class", true, 0, "lat"},
+		{"dl_licence_whole", dl, "DL", "2020", "Licence_number", true, 0, "lat"},
+		{"sts_2019_make_ru", sts, "STS", "2019", "Vehicle_make_ru", true, 0, "lat"},
+		{"sts_2010_make_ru", sts, "STS", "2010", "Vehicle_make_ru", true, 0, "cyr"},
+		{"sts_make_en", sts, "STS", "2019", "Vehicle_make_en", true, 0, "lat"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := wordEngine(tc.field, tc.docType, tc.year, tc.opts, tc.wholeLine, tc.wordIdx); got != tc.want {
+				t.Errorf("wordEngine(%s, %s/%s, whole=%v, i=%d) = %q, want %q",
+					tc.field, tc.docType, tc.year, tc.wholeLine, tc.wordIdx, got, tc.want)
+			}
+		})
+	}
+}

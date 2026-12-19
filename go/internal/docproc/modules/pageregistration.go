@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/geometry"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/imaging"
@@ -36,6 +37,19 @@ const (
 	maxCoarseCandidates   = 2
 	goodCoarseInliers     = 20
 	pageMarginFrac        = 0.03
+
+	// Fast quad-first cascade for unclipped two-page passport spreads: confirm both
+	// Borders quads directly at 0.75x canonical template scale before running SIFT
+	// over the full 1500 px photo. Rejected on any clipped quad, low inlier count,
+	// small spread, or excessive corner shift (falls back to full Register()).
+	quadFastScale          = 0.75
+	quadFastBudget         = 2500
+	quadFastMinInliers     = 12
+	quadFastGoodInliers    = 24
+	quadFastRadiusFull     = 90.0
+	quadFastReprojFull     = 3.0
+	quadFastMinIoU         = 0.70
+	quadFastMaxCornerShift = 130.0
 )
 
 var refineReprojPx = [2]float64{3.0, 2.0}
@@ -46,6 +60,7 @@ var chainRadiusPx = [2]float64{90.0, 15.0}
 type pageTemplate struct {
 	name          string
 	gray          imaging.Image
+	mask          imaging.Image // binary CV_8U (0 or 255), matching tpl.mask * 255 in Python
 	width, height int
 	kp            []imaging.Point
 	desc          [][]float32
@@ -89,6 +104,23 @@ type registrarPage struct {
 	refs []*pageTemplate
 }
 
+type quadFastRef struct {
+	tpl  *pageTemplate
+	desc [][]float32
+	pts  []imaging.Point
+}
+
+type quadFastPage struct {
+	name string
+	refs []quadFastRef
+}
+
+type quadFastContext struct {
+	hw, hh  int
+	corners [4]imaging.Point
+	pages   []quadFastPage
+}
+
 // PageRegistrar registers the pages of one document type against its templates.
 // Port of the PageRegistrar class, defaults matching PageRegistrar() in pipeline.py:
 // nfeatures=6000, use_ecc=False, line_quads=True, line_refine=True, line_dewarp=True.
@@ -96,19 +128,22 @@ type PageRegistrar struct {
 	sift    *imaging.SiftDetector
 	matcher *imaging.L2Matcher
 
-	pages []registrarPage
+	pages        []registrarPage
 	pageW, pageH int
 	margin       int
 	outW, outH   int
 
 	// RefitRounds is PageRegistrar.refit_rounds: after MAGSAC, re-fit the homography by least
 	// squares on its inliers and re-select them, up to this many times. 0 (the passport path)
-	// keeps MAGSAC'"'"'s answer.
+	// keeps MAGSAC's answer.
 	RefitRounds int
 
 	LineQuads  bool
 	LineRefine bool
 	LineDewarp bool
+
+	quadFastOnce sync.Once
+	quadFastCtx  *quadFastContext
 }
 
 type templateMeta struct {
@@ -186,11 +221,10 @@ func loadPageTemplate(name, imagePath, maskPath string, sift *imaging.SiftDetect
 	maskBin := imaging.ThresholdFixed(maskGray, 127)
 
 	kp, desc := sift.DetectAndComputeMasked(gray, maskBin)
-	maskBin.Close()
 
 	w, h := gray.Width(), gray.Height()
 	return &pageTemplate{
-		name: name, gray: gray, width: w, height: h, kp: kp, desc: desc,
+		name: name, gray: gray, mask: maskBin, width: w, height: h, kp: kp, desc: desc,
 		corners: [4]imaging.Point{{X: 0, Y: 0}, {X: float64(w), Y: 0},
 			{X: float64(w), Y: float64(h)}, {X: 0, Y: float64(h)}},
 	}, nil
@@ -200,6 +234,7 @@ func (r *PageRegistrar) Close() error {
 	for _, p := range r.pages {
 		for _, t := range p.refs {
 			_ = t.gray.Close()
+			_ = t.mask.Close()
 		}
 	}
 	if r.sift != nil {
@@ -512,12 +547,236 @@ func (r *PageRegistrar) accept(gray imaging.Image, tpl *pageTemplate, H [3][3]fl
 
 // ------------------------------------------------------------------- driver
 
+// getQuadFastCtx lazily builds 0.75x template descriptors for the fast quad-first cascade.
+// Port of PageRegistrar._get_quad_fast_ctx.
+func (r *PageRegistrar) getQuadFastCtx() *quadFastContext {
+	r.quadFastOnce.Do(func() {
+		hw := int(math.RoundToEven(float64(r.pageW) * quadFastScale))
+		hh := int(math.RoundToEven(float64(r.pageH) * quadFastScale))
+		corners := [4]imaging.Point{
+			{X: 0, Y: 0},
+			{X: float64(hw), Y: 0},
+			{X: float64(hw), Y: float64(hh)},
+			{X: 0, Y: float64(hh)},
+		}
+		pagesS := make([]quadFastPage, 0, len(r.pages))
+		for _, p := range r.pages {
+			srefs := make([]quadFastRef, 0, len(p.refs))
+			for _, tpl := range p.refs {
+				hg := imaging.Resize(tpl.gray, hw, hh, imaging.InterArea)
+				hm := imaging.Resize(tpl.mask, hw, hh, imaging.InterNearest)
+				kp, desc := r.sift.DetectAndComputeMaskedBudget(hg, hm, quadFastBudget)
+				_ = hg.Close()
+				_ = hm.Close()
+				srefs = append(srefs, quadFastRef{tpl: tpl, desc: desc, pts: kp})
+			}
+			pagesS = append(pagesS, quadFastPage{name: p.name, refs: srefs})
+		}
+		r.quadFastCtx = &quadFastContext{hw: hw, hh: hh, corners: corners, pages: pagesS}
+	})
+	return r.quadFastCtx
+}
+
+// matchScaled matches 0.75x template descriptors against a warped quad patch.
+// Port of PageRegistrar._match_scaled.
+func (r *PageRegistrar) matchScaled(tdesc [][]float32, tpts, kp []imaging.Point, desc [][]float32,
+	radius, reproj float64) matchResult {
+
+	if len(tdesc) < 8 || len(desc) < 8 {
+		return matchResult{}
+	}
+	knn := r.matcher.KnnMatch2(tdesc, desc)
+	var src, dst []imaging.Point
+	for i, ms := range knn {
+		if len(ms) != 2 {
+			continue
+		}
+		if ms[0].Distance < ratioTest*ms[1].Distance {
+			src = append(src, kp[ms[0].TrainIdx])
+			dst = append(dst, tpts[i])
+		}
+	}
+	if len(src) < 8 {
+		return matchResult{Inliers: len(src)}
+	}
+	disp := make([]imaging.Point, len(src))
+	var roughX, roughY []float64
+	for i := range src {
+		dx := src[i].X - dst[i].X
+		dy := src[i].Y - dst[i].Y
+		disp[i] = imaging.Point{X: dx, Y: dy}
+		if math.Hypot(dx, dy) < 2.5*radius {
+			roughX = append(roughX, dx)
+			roughY = append(roughY, dy)
+		}
+	}
+	if len(roughX) >= 6 {
+		mx, my := median(roughX), median(roughY)
+		for i := range disp {
+			disp[i].X -= mx
+			disp[i].Y -= my
+		}
+	}
+	var keptSrc, keptDst []imaging.Point
+	for i, d := range disp {
+		if math.Hypot(d.X, d.Y) < radius {
+			keptSrc = append(keptSrc, src[i])
+			keptDst = append(keptDst, dst[i])
+		}
+	}
+	if len(keptSrc) < 8 {
+		return matchResult{Inliers: len(keptSrc)}
+	}
+	H, mask, ok := imaging.FindHomographyMagsac(keptSrc, keptDst, reproj, 5000, 0.999)
+	if !ok {
+		return matchResult{}
+	}
+	var inl []imaging.Point
+	for i, keep := range mask {
+		if keep && i < len(keptDst) {
+			inl = append(inl, keptDst[i])
+		}
+	}
+	return matchResult{H: H, Inliers: len(inl), Pts: inl, OK: true}
+}
+
+// tryQuadFirst confirms two unclipped Borders quads directly at 0.75x canonical scale.
+// Port of PageRegistrar._try_quad_first. Returns nil to fall back to full Register().
+func (r *PageRegistrar) tryQuadFirst(gray imaging.Image, quads [][]imaging.Point) []PageRegistration {
+	if len(r.pages) != 2 || len(quads) != 2 || r.RefitRounds > 0 {
+		return nil
+	}
+	wImg, hImg := gray.Width(), gray.Height()
+	type orderedQuad struct {
+		qi   int
+		quad []imaging.Point
+	}
+	ordered := make([]orderedQuad, 0, 2)
+	for qi, q := range quads {
+		if len(q) != 4 {
+			return nil
+		}
+		q32 := make([]imaging.Point, 4)
+		for k, p := range q {
+			x := float64(float32(p.X))
+			y := float64(float32(p.Y))
+			if x <= 1 || y <= 1 || x >= float64(wImg)-2 || y >= float64(hImg)-2 {
+				return nil
+			}
+			q32[k] = imaging.Point{X: x, Y: y}
+		}
+		ordered = append(ordered, orderedQuad{qi: qi, quad: imaging.OrderPoints(q32)})
+	}
+	sort.SliceStable(ordered, func(a, b int) bool {
+		var ya, yb float64
+		for k := 0; k < 4; k++ {
+			ya += ordered[a].quad[k].Y
+			yb += ordered[b].quad[k].Y
+		}
+		return ya/4.0 < yb/4.0
+	})
+
+	ctx := r.getQuadFastCtx()
+	sInv := [3][3]float64{
+		{1.0 / quadFastScale, 0, 0},
+		{0, 1.0 / quadFastScale, 0},
+		{0, 0, 1},
+	}
+	radius := quadFastRadiusFull * quadFastScale
+	reproj := quadFastReprojFull * quadFastScale
+	minSpread := minSpreadPx * quadFastScale
+
+	results := make([]PageRegistration, 0, 2)
+	for ti := 0; ti < 2; ti++ {
+		qi, qOrd := ordered[ti].qi, ordered[ti].quad
+		pageS := ctx.pages[ti]
+		Hq, ok := imaging.SolvePerspective4(
+			[4]imaging.Point{qOrd[0], qOrd[1], qOrd[2], qOrd[3]},
+			ctx.corners,
+		)
+		if !ok {
+			return nil
+		}
+		patch := imaging.WarpByHomography(gray, Hq, ctx.hw, ctx.hh, true)
+		kp, desc := r.sift.DetectAndComputeBudget(patch, quadFastBudget)
+		_ = patch.Close()
+
+		type bestCand struct {
+			inl    int
+			H      [3][3]float64
+			refIdx int
+			quad   []imaging.Point
+		}
+		var best *bestCand
+		refArea := contourArea(qOrd)
+		for rIdx, sr := range pageS.refs {
+			m := r.matchScaled(sr.desc, sr.pts, kp, desc, radius, reproj)
+			if !m.OK || m.Inliers < quadFastMinInliers || !spreadOK(m.Pts, minSpread) {
+				continue
+			}
+			HResInv, invOK := imaging.InvertH(m.H)
+			if !invOK {
+				continue
+			}
+			mc := imaging.PerspectiveTransformF32(HResInv, ctx.corners[:])
+			if len(mc) != 4 {
+				continue
+			}
+			finite := true
+			maxShift := 0.0
+			for k := 0; k < 4; k++ {
+				if math.IsNaN(mc[k].X) || math.IsInf(mc[k].X, 0) ||
+					math.IsNaN(mc[k].Y) || math.IsInf(mc[k].Y, 0) {
+					finite = false
+					break
+				}
+				if d := math.Hypot(mc[k].X-ctx.corners[k].X, mc[k].Y-ctx.corners[k].Y); d > maxShift {
+					maxShift = d
+				}
+			}
+			if !finite || maxShift/quadFastScale > quadFastMaxCornerShift {
+				continue
+			}
+			HFull := imaging.MulH(imaging.MulH(sInv, m.H), Hq)
+			quadFull := sr.tpl.quadInImage(HFull)
+			if !r.saneQuad(quadFull, wImg, hImg, refArea, true) {
+				continue
+			}
+			if quadIoU(qOrd, quadFull) < quadFastMinIoU {
+				continue
+			}
+			if best == nil || m.Inliers > best.inl {
+				best = &bestCand{inl: m.Inliers, H: HFull, refIdx: rIdx, quad: quadFull}
+			}
+			if m.Inliers >= quadFastGoodInliers {
+				break
+			}
+		}
+		if best == nil {
+			return nil
+		}
+		hCopy := best.H
+		results = append(results, PageRegistration{
+			Name:    pageS.name,
+			H:       &hCopy,
+			Inliers: best.inl,
+			Method:  fmt.Sprintf("quadfast%d", qi),
+			Quad:    best.quad,
+			Ref:     best.refIdx,
+		})
+	}
+	return results
+}
+
 // Register registers every template page in img (upright RGB photo). quads are
 // optional Borders page quads (photo pixels) used as coarse search regions and, when
 // nothing else matches, as a geometric prior. Port of PageRegistrar.register.
 func (r *PageRegistrar) Register(img imaging.Image, quads [][]imaging.Point) []PageRegistration {
 	gray := imaging.ToGray(img)
 	defer gray.Close()
+	if fast := r.tryQuadFirst(gray, quads); fast != nil {
+		return fast
+	}
 	kp, desc := r.sift.DetectAndCompute(gray)
 
 	type quadFeat struct {

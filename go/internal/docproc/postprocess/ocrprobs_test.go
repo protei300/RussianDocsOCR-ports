@@ -240,3 +240,59 @@ func TestDecodeSpaceSuppressedInDisallowedFallback(t *testing.T) {
 		t.Fatalf("DecodeWithSpace(false) fallback: got (%q, %v), want %q", got, err, "И")
 	}
 }
+
+// Mirrors models-v19 OCRLatin alphabet (148 symbols + blank = 149 classes, space at class 148):
+// SupportsSpace() is true, allowSpace=true emits "B B1 M", allowSpace=false masks space before
+// argmax so blank wins ("BB1M").
+func TestDecodeLatinModelsV19SpaceMasking(t *testing.T) {
+	const latinV19Alpha = "0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~AÀÁÂÃĀĂÄÅǍĄBCĆČÇDĐĎEÈÉÊĒĖËĚĘFGĞĢHIıÌÍÎĪİÏǏĮJKĶLŁĹĽĻMNŃÑŇŅOÒÓÔÕŌÖŐǑPQRŔŘSŚŠȘŞTŤȚUÙÚÛŪÜŮŰǓŲVWXYÝZŹŻŽÆÞẞðØŒƏ "
+	runes := []rune(latinV19Alpha)
+	if len(runes) != 148 || runes[147] != ' ' {
+		t.Fatalf("unexpected latin v19 alphabet length=%d last=%q", len(runes), runes[len(runes)-1])
+	}
+	// Mirrors ocr_alphabets.json (space is NOT listed in allowed; NewOcrProbs auto-allows ' ').
+	allowed := allowedOf("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	p, err := NewOcrProbs(latinV19Alpha, allowed, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.SupportsSpace() {
+		t.Fatal("Latin v19 alphabet must report SupportsSpace() == true")
+	}
+	if p.spaceIdx != 148 {
+		t.Fatalf("Latin v19 spaceIdx = %d, want 148", p.spaceIdx)
+	}
+
+	idxOf := func(ch rune) int {
+		for i, r := range runes {
+			if r == ch {
+				return i + 1
+			}
+		}
+		t.Fatalf("rune %q not in alphabet", ch)
+		return -1
+	}
+	classes := len(runes) + 1 // 149
+	makeRow := func(win int, blankRunner float32) []float32 {
+		row := make([]float32, classes)
+		row[0] = blankRunner
+		row[win] = 0.70
+		return row
+	}
+	// Sequence: B, ' ', B, 1, ' ', M
+	rows := [][]float32{
+		makeRow(idxOf('B'), 0.10),
+		makeRow(148, 0.25), // space wins over blank (0.25)
+		makeRow(idxOf('B'), 0.10),
+		makeRow(idxOf('1'), 0.10),
+		makeRow(148, 0.25),
+		makeRow(idxOf('M'), 0.10),
+	}
+	a := probs(t, rows)
+	if got, err := p.DecodeWithSpace(a, true); err != nil || got != "B B1 M" {
+		t.Fatalf("DecodeWithSpace(true): got (%q, %v), want %q", got, err, "B B1 M")
+	}
+	if got, err := p.DecodeWithSpace(a, false); err != nil || got != "BB1M" {
+		t.Fatalf("DecodeWithSpace(false): got (%q, %v), want %q", got, err, "BB1M")
+	}
+}

@@ -104,12 +104,17 @@ func cellTilts(region imaging.Image, cells [][4]float64) [][2]float64 {
 	if w2 != w || h2 != h {
 		return results
 	}
+	for i, v := range ink {
+		if v > 0 {
+			ink[i] = 1
+		}
+	}
 	inkImg, err := imaging.NewGrayFromBytes(ink, w, h)
 	if err != nil {
 		return results
 	}
 	defer inkImg.Close()
-	validImg := imaging.NewGrayFilled(h, w, 255)
+	validImg := imaging.NewGrayFilled(h, w, 1)
 	defer validImg.Close()
 
 	type box struct{ x, y, w, h int }
@@ -119,55 +124,86 @@ func cellTilts(region imaging.Image, cells [][4]float64) [][2]float64 {
 			maxInt(2, int(c[2]*profileScale)), maxInt(2, int(c[3]*profileScale))}
 	}
 
+	// Cache per unique angle: overlapping fine windows (and integer angles already
+	// scored in the coarse pass) reuse their rotated projection scores bit-exact.
+	angleCache := map[int64][]float64{}
+	rotC := make([]int32, h*w)
+	cntC := make([]int32, h*w)
+
+	scoreOne := func(a float64) []float64 {
+		key := int64(math.Round(a * 1e6))
+		if hit, ok := angleCache[key]; ok {
+			return hit
+		}
+		rowOut := make([]float64, len(boxes))
+		rot := imaging.RotateNearestZero(inkImg, a)
+		cnt := imaging.RotateNearestZero(validImg, a)
+		rb, errR := rot.Bytes()
+		cb, errC := cnt.Bytes()
+		if errR != nil || errC != nil {
+			rot.Close()
+			cnt.Close()
+			angleCache[key] = rowOut
+			return rowOut
+		}
+		// Row sums of every cell from one cumulative sum along x.
+		for y := 0; y < h; y++ {
+			off := y * w
+			var accR, accC int32
+			for x := 0; x < w; x++ {
+				accR += int32(rb[off+x])
+				accC += int32(cb[off+x])
+				rotC[off+x] = accR
+				cntC[off+x] = accC
+			}
+		}
+		rot.Close()
+		cnt.Close()
+
+		for j, b := range boxes {
+			x2 := minInt(b.x+b.w, w) - 1 // inclusive
+			y2 := minInt(b.y+b.h, h)
+			if b.y >= y2 || b.x > x2 || x2 < 0 {
+				continue
+			}
+			nRows := y2 - b.y
+			inkRow := make([]int64, nRows)
+			cntRow := make([]int64, nRows)
+			var cmax int64
+			for y := b.y; y < y2; y++ {
+				off := y * w
+				si := int64(rotC[off+x2])
+				sc := int64(cntC[off+x2])
+				if b.x > 0 {
+					si -= int64(rotC[off+b.x-1])
+					sc -= int64(cntC[off+b.x-1])
+				}
+				inkRow[y-b.y], cntRow[y-b.y] = si, sc
+				if sc > cmax {
+					cmax = sc
+				}
+			}
+			if cmax <= 0 {
+				continue
+			}
+			var prof []float64
+			for r := range cntRow {
+				if enoughValid(cntRow[r], cmax) {
+					prof = append(prof, float64(inkRow[r])/float64(maxInt64(cntRow[r], 1)))
+				}
+			}
+			if len(prof) > 2 {
+				rowOut[j] = varianceF64(prof)
+			}
+		}
+		angleCache[key] = rowOut
+		return rowOut
+	}
+
 	score := func(angles []float64) [][]float64 {
 		out := make([][]float64, len(angles))
 		for i, a := range angles {
-			out[i] = make([]float64, len(boxes))
-			rot := imaging.RotateNearestZero(inkImg, a)
-			cnt := imaging.RotateNearestZero(validImg, a)
-			rb, errR := rot.Bytes()
-			cb, errC := cnt.Bytes()
-			if errR != nil || errC != nil {
-				rot.Close()
-				cnt.Close()
-				continue
-			}
-			for j, b := range boxes {
-				x2 := minInt(b.x+b.w, w) // exclusive
-				y2 := minInt(b.y+b.h, h)
-				if b.y >= y2 || b.x >= x2 {
-					continue
-				}
-				inkRow := make([]int64, y2-b.y)
-				cntRow := make([]int64, y2-b.y)
-				var cmax int64
-				for y := b.y; y < y2; y++ {
-					var si, sc int64
-					for x := b.x; x < x2; x++ {
-						si += int64(rb[y*w+x])
-						sc += int64(cb[y*w+x])
-					}
-					// the images hold 0 / 255: counts of pixels, as the reference's 0 / 1 floats
-					inkRow[y-b.y], cntRow[y-b.y] = si/255, sc/255
-					if sc/255 > cmax {
-						cmax = sc / 255
-					}
-				}
-				if cmax <= 0 {
-					continue
-				}
-				var prof []float64
-				for r := range cntRow {
-					if enoughValid(cntRow[r], cmax) {
-						prof = append(prof, float64(inkRow[r])/float64(maxInt64(cntRow[r], 1)))
-					}
-				}
-				if len(prof) > 2 {
-					out[i][j] = varianceF64(prof)
-				}
-			}
-			rot.Close()
-			cnt.Close()
+			out[i] = scoreOne(a)
 		}
 		return out
 	}
