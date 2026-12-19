@@ -55,10 +55,13 @@ public class Session(
                 options.setMemoryPatternOptimization(false)
             }
             val isDynamicOcr = modelKey.startsWith("OCR/")
+            // ORT 1.21.1 XNNPACK EP collapses dynamic batch=28 to (1, 1) on MobileNetV2 GlobalAveragePool
+            // (Glare/Blur shared 28-tile quality batch), so keep those two on standard CPU EP.
+            val isDynamicBatchQuality = modelKey == "Glare" || modelKey == "Blur"
             val wantXnnpack = when (AndroidRuntimeConfig.xnnpackMode) {
                 XnnpackMode.OFF -> false
-                XnnpackMode.DETECTORS_ONLY -> !isDynamicOcr
-                XnnpackMode.ALL -> true
+                XnnpackMode.DETECTORS_ONLY -> !isDynamicOcr && !isDynamicBatchQuality
+                XnnpackMode.ALL -> !isDynamicBatchQuality
             }
             if (wantXnnpack) {
                 // XNNPACK manages its own thread pool; keep ORT intra-op at 1 to avoid thread oversubscription.
