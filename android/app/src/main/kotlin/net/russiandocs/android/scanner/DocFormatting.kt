@@ -187,29 +187,13 @@ object DocFormatting {
         return keys.sortedWith(compareBy({ rank[it] ?: Int.MAX_VALUE }, { it }))
     }
 
-    fun buildQualityChips(quality: Map<String, String>): List<QualityChipData> {
-        val chips = mutableListOf<QualityChipData>()
-        quality["Glare"]?.let { v ->
-            val ok = v.equals("good", ignoreCase = true)
-            chips += QualityChipData(if (ok) "Без бликов" else "Есть блики", ok)
-        }
-        quality["Blur"]?.let { v ->
-            val ok = v.equals("good", ignoreCase = true)
-            chips += QualityChipData(if (ok) "Чёткий кадр" else "Размытие", ok)
-        }
-        val printFake = quality["PrintSpoofing"]?.equals("FAKE", ignoreCase = true) == true
-        val lcdFake = quality["LCDSpoofing"]?.equals("FAKE", ignoreCase = true) == true
-        if (quality.containsKey("PrintSpoofing") || quality.containsKey("LCDSpoofing")) {
-            val ok = !printFake && !lcdFake
-            val text = when {
-                lcdFake -> "Снято с экрана"
-                printFake -> "Копия / печать"
-                else -> "Оригинал"
-            }
-            chips += QualityChipData(text, ok)
-        }
-        return chips
-    }
+    /**
+     * Stage A (2026-12-19 quality gates audit): legacy `models-v4` single-frame classifiers
+     * (`Blur` threshold 0.90 -> 23% FP, `Glare` 1-tile -> 13% FP, `Print`/`LCD` 224x224 -> 16-20% FP)
+     * are no longer surfaced directly as user-facing warning pills. Calibrated physical quality
+     * pills will be wired here once the deterministic Early Gate is ported in Stage D.
+     */
+    fun buildQualityChips(quality: Map<String, String>): List<QualityChipData> = emptyList()
 
     fun verdictSummary(verdict: FieldVerdict?, fieldKey: String = ""): Pair<String, String?>? {
         if (verdict == null) return null
