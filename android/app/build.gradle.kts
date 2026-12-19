@@ -23,7 +23,7 @@ val generatedAssetsDir = file("build/generated/rdocsAssets")
 val generatedDebugDemoAssetsDir = file("build/generated/rdocsDebugDemoAssets")
 val generatedTestAssetsDir = file("build/generated/rdocsTestAssets")
 
-// Base-accurate + StampOCR v4 profile (14 models, ~250 MB uncompressed .onnx via mmap) covering 16 types including registration stamps.
+// Base-accurate + StampOCR v4 profile (14 models, ~193 MB uncompressed .onnx via mmap in models-v19) covering 16 types including registration stamps.
 val baseModelSubdirs = listOf(
     "Blur",
     "Borders",
@@ -139,8 +139,8 @@ val syncConformanceTestAssets by tasks.registering(Sync::class) {
 
 // Release builds package only arm64-v8a; debug/test builds also include x86_64 for local Android 15 emulator.
 val abiMode = (findProperty("rdocsAbis") as String?) ?: "both"
-val appVersionCode = (findProperty("rdocsVersionCode") as String?)?.toIntOrNull() ?: 1
-val appVersionName = (findProperty("rdocsVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val appVersionCode = (findProperty("rdocsVersionCode") as String?)?.toIntOrNull() ?: 3
+val appVersionName = (findProperty("rdocsVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.3.0"
 
 val releaseStoreFilePath = (findProperty("rdocsSigningStoreFile") as String?)
     ?: System.getenv("RDOCS_SIGNING_STORE_FILE")

@@ -176,7 +176,7 @@ func Open(path string, device Device, threads int) (*Session, error) {
 		if err := opts.SetIntraOpNumThreads(threads); err != nil {
 			return nil, err
 		}
-		if err := opts.SetInterOpNumThreads(threads); err != nil {
+		if err := opts.SetInterOpNumThreads(1); err != nil {
 			return nil, err
 		}
 	}

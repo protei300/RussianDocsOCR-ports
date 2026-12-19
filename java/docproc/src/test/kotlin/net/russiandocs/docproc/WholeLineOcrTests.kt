@@ -3,6 +3,7 @@ package net.russiandocs.docproc
 import net.russiandocs.docproc.imaging.Crop
 import net.russiandocs.docproc.imaging.Image
 import net.russiandocs.docproc.modules.Field
+import net.russiandocs.docproc.modules.OcrCorrections
 import net.russiandocs.docproc.modules.OcrReader
 import net.russiandocs.docproc.pipeline.FieldWords
 import net.russiandocs.docproc.pipeline.Ocr
@@ -91,17 +92,74 @@ class WholeLineOcrTests {
     }
 
     @Test
+    fun ocrProbsLatinSpaceMaskingAndDecoding() {
+        // Real models-v19 Latin alphabet shape: 148 chars ending with ' ' (class index 148, 149 total classes).
+        val latinAlphabet =
+            "0123456789!\"#\$%&'()*+,-./:;<=>?@[\\]^_`{|}~" +
+                "AÀÁÂÃĀĂÄÅǍĄBCĆČÇDĐĎEÈÉÊĒĖËĚĘFGĞĢHIıÌÍÎĪİÏǏĮJKĶLŁĹĽĻ" +
+                "MNŃÑŇŅOÒÓÔÕŌÖŐǑPQRŔŘSŚŠȘŞTŤȚUÙÚÛŪÜŮŰǓŲVWXYÝZŹŻŽÆÞẞðØŒƏ "
+        val allowedLatin = (('0'..'9') + ('A'..'Z') + listOf('-', '.', '/')).map { it.toString() }.toSet()
+        val post = OcrProbs(alphabet = latinAlphabet, allowedChars = allowedLatin, blankIndex = 0)
+        assertTrue(post.supportsSpace)
+        val classes = post.alphabet.size + 1
+        assertEquals(149, classes)
+        val idxB = post.alphabet.indexOf("B") + 1
+        val idx1 = post.alphabet.indexOf("1") + 1
+        val idxM = post.alphabet.indexOf("M") + 1
+        val idxSpace = post.alphabet.indexOf(" ") + 1
+        assertEquals(148, idxSpace)
+
+        // Timesteps: B, space, B, 1, space, M -> "B B1 M" with allowSpace=true, "BB1M" with allowSpace=false.
+        val steps = 6
+        val logits = FloatArray(steps * classes) { 0.001f }
+        logits[0 * classes + idxB] = 0.90f
+        logits[1 * classes + 0] = 0.30f
+        logits[1 * classes + idxSpace] = 0.65f
+        logits[2 * classes + idxB] = 0.90f
+        logits[3 * classes + idx1] = 0.90f
+        logits[4 * classes + 0] = 0.30f
+        logits[4 * classes + idxSpace] = 0.65f
+        logits[5 * classes + idxM] = 0.90f
+        val probs = NdArray.fromFloat32(logits, 1, steps, classes)
+
+        assertEquals("B B1 M", post.decode(probs, allowSpace = true))
+        assertEquals("BB1M", post.decode(probs, allowSpace = false))
+    }
+
+    @Test
+    fun checkDriverClassPreservesSpacesBetweenTokens() {
+        assertEquals("B B1 M", OcrCorrections.checkDriverClass("B B1 M"))
+        assertEquals("B B1 M", OcrCorrections.checkDriverClass("  B   B1\tM "))
+        assertEquals("B B1 M", OcrCorrections.checkDriverClass("B! X B1 M."))
+        assertEquals("B1", OcrCorrections.checkDriverClass("B1"))
+        assertEquals("", OcrCorrections.checkDriverClass("   "))
+        assertEquals("", OcrCorrections.checkDriverClass("XYZ"))
+    }
+
+    @Test
+    fun intPassportOptionsRouteNumericFieldsToCyrillic() {
+        val opts = OcrOptions.forDocType("INTPASSPORT_2011")
+        assertEquals(listOf("MRZ"), opts.enFields)
+        for (field in listOf("Issue_date", "Expiration_date", "Birth_date", "Issue_organisation_code", "Licence_number")) {
+            assertTrue(field in opts.ruFields, "$field should be in ruFields")
+            assertFalse(field in opts.enFields, "$field should not be in enFields")
+        }
+    }
+
+    @Test
     fun spaceCapableCyrillicBypassesWordsDetectorOnEligibleFields() {
         data class CaseResult(val detectorCalls: Int, val patchCount: Int, val isWholeLine: Boolean, val wordBoxesNull: Boolean)
 
         fun runCase(
             docType: String,
             fieldName: String,
-            supportsSpace: Boolean,
+            cyrSupportsSpace: Boolean,
+            latSupportsSpace: Boolean = false,
+            optionsOverride: OcrOptions? = null,
             enFields: List<String> = emptyList(),
         ): CaseResult {
             var calls = 0
-            val options = OcrOptions(
+            val options = optionsOverride ?: OcrOptions(
                 neededSplit = listOf(fieldName),
                 enFields = enFields,
                 ruFields = listOf(fieldName),
@@ -113,7 +171,8 @@ class WholeLineOcrTests {
                     fields = listOf(field),
                     options = options,
                     docType = docType,
-                    cyrillicSupportsSpace = supportsSpace,
+                    cyrillicSupportsSpace = cyrSupportsSpace,
+                    latinSupportsSpace = latSupportsSpace,
                 ) { img ->
                     calls++
                     val boxes = listOf(
@@ -145,13 +204,130 @@ class WholeLineOcrTests {
         assertEquals(CaseResult(0, 1, true, true), runCase("INTPASSPORT", "Issue_organization_ru", true))
         assertEquals(CaseResult(1, 2, false, false), runCase("INTPASSPORT", "Issue_organization_ru", false))
         assertEquals(CaseResult(1, 2, false, false), runCase("INTPASSPORT", "Licence_number", true))
-        assertEquals(CaseResult(1, 2, false, false), runCase("SNILS", "Birth_place_ru", true))
+        // Wave 2.1: SNILS bypasses WordsDetector for all neededSplit fields when Cyrillic supports space.
+        val snilsOpts = OcrOptions.forDocType("SNILS_1996")
+        assertEquals(CaseResult(0, 1, true, true), runCase("SNILS", "Birth_place_ru", true, optionsOverride = snilsOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("SNILS", "Birth_date", true, optionsOverride = snilsOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("SNILS", "Licence_number", true, optionsOverride = snilsOpts))
+        assertEquals(CaseResult(1, 2, false, false), runCase("SNILS", "Birth_place_ru", false, optionsOverride = snilsOpts))
         assertEquals(CaseResult(1, 2, false, false), runCase("BIRTHCERT", "Issue_date", true))
         assertEquals(CaseResult(0, 1, true, true), runCase("BIRTHCERT", "Issue_organization_ru", true))
         assertEquals(
             CaseResult(1, 2, false, false),
             runCase("STS", "Living_region_ru", true, enFields = listOf("Living_region_ru")),
         )
+
+        // Wave 2.3: space-capable Latin bypasses WordsDetector on eligible pure-Latin multi-word fields.
+        val dlOpts = OcrOptions.forDocType("DL_2020")
+        assertEquals(CaseResult(0, 1, true, true), runCase("DL", "Driver_class", false, latSupportsSpace = true, optionsOverride = dlOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("DL", "Birth_place_en", false, latSupportsSpace = true, optionsOverride = dlOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("DL", "Living_region_en", false, latSupportsSpace = true, optionsOverride = dlOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("DL", "Middle_name_en", false, latSupportsSpace = true, optionsOverride = dlOpts))
+        assertEquals(CaseResult(0, 1, true, true), runCase("DL", "Licence_number", false, latSupportsSpace = true, optionsOverride = dlOpts))
+        assertEquals(CaseResult(1, 2, false, false), runCase("DL", "Driver_class", false, latSupportsSpace = false, optionsOverride = dlOpts))
+
+        val extOpts = OcrOptions.forDocType("EXTPASSPORT_2003")
+        assertEquals(CaseResult(0, 1, true, true), runCase("EXTPASSPORT", "Birth_place_en", false, latSupportsSpace = true, optionsOverride = extOpts))
+        assertEquals(CaseResult(1, 2, false, false), runCase("EXTPASSPORT", "Licence_number", true, latSupportsSpace = true, optionsOverride = extOpts))
+
+        val stsOpts = OcrOptions.forDocType("STS_2019")
+        assertEquals(CaseResult(0, 1, true, true), runCase("STS", "Vehicle_make_en", false, latSupportsSpace = true, optionsOverride = stsOpts))
+    }
+
+    @Test
+    fun ocrRunSnilsWholeLineRoutesAllFieldsToCyrillicWithAllowSpace() {
+        val cyrCalls = mutableListOf<Pair<String, Boolean>>()
+        var latCalls = 0
+        val cyrOutputs = ArrayDeque(listOf("112-233-445 95", "31 ОКТЯБРЯ 1998", "Г. МОСКВА"))
+        val cyr = object : OcrReader {
+            override val alphabet: List<String> = listOf("А", " ")
+            override fun predict(word: Image): String {
+                cyrCalls += "single" to false
+                return cyrOutputs.removeFirst()
+            }
+            override fun predict(word: Image, allowSpace: Boolean): String {
+                cyrCalls += "whole" to allowSpace
+                return cyrOutputs.removeFirst()
+            }
+            override fun predictRaw(word: Image): NdArray = error("unused")
+            override fun fixErrors(fieldType: String, text: String): String = text
+        }
+        val lat = object : OcrReader {
+            override val alphabet: List<String> = listOf("A", " ")
+            override fun predict(word: Image): String { latCalls++; return "WRONG" }
+            override fun predict(word: Image, allowSpace: Boolean): String { latCalls++; return "WRONG" }
+            override fun predictRaw(word: Image): NdArray = error("unused")
+            override fun fixErrors(fieldType: String, text: String): String = text
+        }
+        val options = OcrOptions.forDocType("SNILS_1996")
+        val whole = SplitWords.wholeLineRuFields(options, "SNILS", cyrillicSupportsSpace = true)
+        val fNum = FieldWords("Licence_number", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        val fDate = FieldWords("Birth_date", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        val fPlace = FieldWords("Birth_place_ru", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        try {
+            val out = Ocr.run(
+                fields = listOf(fNum, fDate, fPlace),
+                docType = "SNILS",
+                options = options,
+                cyrillic = cyr,
+                latin = lat,
+                wholeLineFields = whole,
+            )
+            assertEquals(0, latCalls)
+            assertEquals(listOf("whole" to true, "whole" to true, "whole" to true), cyrCalls)
+            assertEquals("112-233-445 95", out[0].value)
+            assertEquals("31 ОКТЯБРЯ 1998", out[1].value)
+            assertEquals("Г. МОСКВА", out[2].value)
+        } finally {
+            fNum.close(); fDate.close(); fPlace.close()
+        }
+    }
+
+    @Test
+    fun ocrRunLatinWholeLinePassesAllowSpaceOnlyForWholeLineFields() {
+        val latAllowSpaces = mutableListOf<Boolean>()
+        val latOutputs = ArrayDeque(listOf("B  B1  M", "IVANOV", "99 12 345678"))
+        val cyr = object : OcrReader {
+            override val alphabet: List<String> = emptyList()
+            override fun predict(word: Image): String = error("unused")
+            override fun predictRaw(word: Image): NdArray = error("unused")
+            override fun fixErrors(fieldType: String, text: String): String = text
+        }
+        val lat = object : OcrReader {
+            override val alphabet: List<String> = listOf("A", " ")
+            override fun predict(word: Image): String {
+                latAllowSpaces += false
+                return latOutputs.removeFirst()
+            }
+            override fun predict(word: Image, allowSpace: Boolean): String {
+                latAllowSpaces += allowSpace
+                return latOutputs.removeFirst()
+            }
+            override fun predictRaw(word: Image): NdArray = error("unused")
+            override fun fixErrors(fieldType: String, text: String): String =
+                if (fieldType == "Driver_class") OcrCorrections.checkDriverClass(text) else text
+        }
+        val options = OcrOptions.forDocType("DL_2020")
+        val whole = SplitWords.wholeLineEnFields(options, "DL", latinSupportsSpace = true)
+        val fClass = FieldWords("Driver_class", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        val fLast = FieldWords("Last_name_en", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        val fNum = FieldWords("Licence_number", mutableListOf(inkedLine()), mutableListOf(null), mutableListOf(1))
+        try {
+            val out = Ocr.run(
+                fields = listOf(fClass, fLast, fNum),
+                docType = "DL",
+                options = options,
+                cyrillic = cyr,
+                latin = lat,
+                wholeLineFields = whole,
+            )
+            assertEquals(listOf(true, false, true), latAllowSpaces)
+            assertEquals("B B1 M", out[0].value)
+            assertEquals("IVANOV", out[1].value)
+            assertEquals("99 12 345678", out[2].value)
+        } finally {
+            fClass.close(); fLast.close(); fNum.close()
+        }
     }
 
     @Test

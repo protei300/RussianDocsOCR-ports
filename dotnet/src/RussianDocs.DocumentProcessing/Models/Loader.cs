@@ -179,5 +179,64 @@ public sealed class Model : IDisposable
         return results;
     }
 
+    /// <summary>
+    /// True when this single-input, single-output classification model expects exact
+    /// <paramref name="windowSize"/>x<paramref name="windowSize"/> crops with zero padding,
+    /// so pre-packed tiles can be sent in one batched ONNX run (matching <c>QualityChecker._can_batch</c>).
+    /// </summary>
+    public bool CanBatchClassification(int windowSize)
+    {
+        if (_pre.Length != 1 || _post.Length != 1 || Config.Inputs.Count != 1)
+        {
+            return false;
+        }
+        ModelInput input = Config.Inputs[0];
+        if (input.Shape is not { Count: >= 2 } || input.Shape[0] != windowSize || input.Shape[1] != windowSize)
+        {
+            return false;
+        }
+        return input.PaddingSize is null
+            || (input.PaddingSize.Count >= 2 && input.PaddingSize[0] == 0 && input.PaddingSize[1] == 0);
+    }
+
+    /// <summary>
+    /// Runs a pre-packed batch tensor <c>[N, H, W, C]</c> through the session in one call and
+    /// postprocesses each row of the single output independently.
+    /// </summary>
+    public IResult[] PredictBatchSingleOutput(NdArray batch)
+    {
+        if (_post.Length != 1)
+        {
+            throw new InvalidDataException(
+                $"models: {Config.Name} declares {_post.Length} outputs, batch helper requires 1");
+        }
+        if (batch.Shape.Length < 1 || batch.Shape[0] <= 0)
+        {
+            return [];
+        }
+
+        int batchSize = batch.Shape[0];
+        NdArray[] raw = _session.Run([batch]);
+        NdArray out0 = raw[0];
+        if (out0.Shape.Length < 1 || out0.Shape[0] != batchSize)
+        {
+            throw new InvalidDataException(
+                $"models: {Config.Name} batch output shape {NdArray.Describe(out0.Shape)} does not match batch size {batchSize}");
+        }
+
+        int rowBytes = out0.Data.Length / batchSize;
+        int[] rowShape = [1, .. out0.Shape[1..]];
+        var context = new Context();
+        var results = new IResult[batchSize];
+        for (int i = 0; i < batchSize; i++)
+        {
+            var sliceData = new byte[rowBytes];
+            Buffer.BlockCopy(out0.Data, i * rowBytes, sliceData, 0, rowBytes);
+            var slice = new NdArray(sliceData, rowShape, out0.Dtype, out0.ItemSize);
+            results[i] = _post[0].Apply(slice, context);
+        }
+        return results;
+    }
+
     public void Dispose() => _session.Dispose();
 }

@@ -312,10 +312,13 @@ public sealed class Recognizer : IDisposable
         }
 
         _docTypeAngles = new DocTypeAngles(root, paths, device, intraOpThreads);
-        _glare = new Glare(root, paths, device, intraOpThreads);
-        _blur = new Blur(root, paths, device, intraOpThreads);
-        _printSpoofing = Spoofing.Print(root, paths, device, intraOpThreads);
-        _lcdSpoofing = Spoofing.Lcd(root, paths, device, intraOpThreads);
+        // Quality models are tiny (~0.39M params) and execute concurrently inside RunQuality.
+        // Capping them to 1 intra-op thread on CPU prevents thread oversubscription (pipeline.py).
+        int qualThreads = device == Device.Cpu ? 1 : intraOpThreads;
+        _glare = new Glare(root, paths, device, qualThreads);
+        _blur = new Blur(root, paths, device, qualThreads);
+        _printSpoofing = Spoofing.Print(root, paths, device, qualThreads);
+        _lcdSpoofing = Spoofing.Lcd(root, paths, device, qualThreads);
         _docDetector = new DocDetector(root, paths, device, intraOpThreads);
         _deskewer = DocDeskewer.ForPipeline();
         _device = device;
@@ -724,13 +727,16 @@ public sealed class Recognizer : IDisposable
             // `registered`: a canvas rebuilt from the printed blank was straightened by its own lines
             // already, and the projection-profile deskew is NOT run on top of it (see below).
             bool registered = false;
+            List<Image>? registeredPages = null;
+            Placement[]? registeredPlacements = null;
             timings.Time(Timings.RegisterPages, () =>
             {
                 string lowered = meta.DocType.ToLowerInvariant();
-                (Image Canvas, IMap Map)? rebuilt;
+                (Image Canvas, IMap Map, List<Image>? Pages, Placement[]? Placements)? rebuilt;
                 if (lowered.StartsWith("sts", StringComparison.Ordinal))
                 {
-                    rebuilt = _cardRegistration ? RegisterCard(upright, segments, meta.DocType) : null;
+                    (Image Canvas, IMap Map)? card = _cardRegistration ? RegisterCard(upright, segments, meta.DocType) : null;
+                    rebuilt = card is { } c ? (c.Canvas, c.Map, null, null) : null;
                 }
                 else
                 {
@@ -749,6 +755,15 @@ public sealed class Recognizer : IDisposable
                     // The stitch of the registered pages replaces the map of the Borders canvas
                     // (`det['geometry'] = stitched_geometry(...)`).
                     bordersMap = built.Map;
+                    if (built.Pages is not null)
+                    {
+                        foreach (Image p in built.Pages)
+                        {
+                            results.Own(p);
+                        }
+                        registeredPages = built.Pages;
+                        registeredPlacements = built.Placements;
+                    }
                     registered = true;
                 }
             });
@@ -802,6 +817,14 @@ public sealed class Recognizer : IDisposable
                 TextFieldsDetector detector = meta.DocType == DocTypeAngles.MigrationCard
                     ? _migrationFields!
                     : _textFields;
+                if (detector == _textFields
+                    && registeredPages is { Count: >= 2 }
+                    && registeredPlacements is not null
+                    && registeredPlacements.Length == registeredPages.Count)
+                {
+                    return FieldsFromPages(detector, registeredPages, registeredPlacements,
+                        ocrOptions.NeedsLicenceRotation);
+                }
                 List<Field> detected = detector.PredictTransform(deskewed, ocrOptions.NeedsLicenceRotation);
                 ReadMargins(detected, ocrOptions, deskewed);
                 return detected;
@@ -908,7 +931,8 @@ public sealed class Recognizer : IDisposable
                 (string bareType, string year) = OcrOptions.SplitDocType(meta.DocType);
 
                 SplitOutcome split = timings.Time(Timings.SplitWords,
-                    () => SplitWords.Run(fields, ocrOptions, _words, bareType, _cyrillic.SupportsSpace));
+                    () => SplitWords.Run(fields, ocrOptions, _words, bareType,
+                        _cyrillic.SupportsSpace, _latin.SupportsSpace));
                 List<FieldWords> fieldWords = split.Fields;
                 results.WordsFallback = split.Flags.Fallback;
                 results.WordsNoInk = split.Flags.NoInk;
@@ -1162,7 +1186,7 @@ public sealed class Recognizer : IDisposable
     /// </summary>
     /// <returns>The stitched canvas, or null when no page could be registered or warped at all — the
     /// caller then keeps the Borders canvas unchanged, matching <c>if pages:</c> in the reference.</returns>
-    private (Image Canvas, IMap Map)? RegisterPages(Image upright, List<Point[]> segments)
+    private (Image Canvas, IMap Map, List<Image>? Pages, Placement[]? Placements)? RegisterPages(Image upright, List<Point[]> segments)
     {
         const double QuadSamePageIou = 0.40;
         const double QuadClippedIou = 0.80;
@@ -1231,6 +1255,7 @@ public sealed class Recognizer : IDisposable
         var pages = new List<Image>();
         var pageQuads = new List<Point[]>();
         var pageMaps = new List<IMap?>();
+        bool handedOff = false;
         try
         {
             for (int ri = 0; ri < regs.Count; ri++)
@@ -1277,14 +1302,67 @@ public sealed class Recognizer : IDisposable
             }
             (Image? stitched, Placement[] placements) = Geometry.StitchPagesPlaced(pages, pageQuads,
                 StackDirection.Vertical);
-            return (stitched!, Stitched.Geometry([.. pages.Select(pg => (pg.Width, pg.Height))], placements, pageMaps));
+            IMap map = Stitched.Geometry([.. pages.Select(pg => (pg.Width, pg.Height))], placements, pageMaps);
+            handedOff = true;
+            return (stitched!, map, pages, placements);
         }
         finally
         {
-            foreach (Image p in pages)
+            if (!handedOff)
             {
-                p.Dispose();
+                foreach (Image p in pages)
+                {
+                    p.Dispose();
+                }
             }
+        }
+    }
+
+    /// <summary>
+    /// Runs the field detector on each page of a stitched two-page spread separately and projects the
+    /// boxes onto the stitched canvas while keeping the full-resolution page patches. Port of
+    /// <c>FieldsStage._fields_from_pages</c>.
+    /// </summary>
+    private static List<Field> FieldsFromPages(TextFieldsDetector detector,
+        IReadOnlyList<Image> pages, IReadOnlyList<Placement> placements, bool rotateLicence)
+    {
+        var all = new List<Field>();
+        try
+        {
+            for (int i = 0; i < pages.Count; i++)
+            {
+                Image page = pages[i];
+                Placement placement = placements[i];
+                (_, _, int placedW, int placedH) = Stitched.Rect(page.Width, page.Height, placement);
+                var unplace = new ChainMap([
+                    new OffsetMap(-placement.Dx, -placement.Dy),
+                    new ScaleMap((double)page.Width / placedW, (double)page.Height / placedH),
+                ]);
+
+                List<Field> pageFields = detector.PredictTransform(page, rotateLicence);
+                foreach (Field f in pageFields)
+                {
+                    Box b = f.Box;
+                    var moved = new Box
+                    {
+                        X1 = PyNum.RoundHalfEvenToInt(b.X1 * placement.Scale + placement.Dx),
+                        Y1 = PyNum.RoundHalfEvenToInt(b.Y1 * placement.Scale + placement.Dy),
+                        X2 = PyNum.RoundHalfEvenToInt(b.X2 * placement.Scale + placement.Dx),
+                        Y2 = PyNum.RoundHalfEvenToInt(b.Y2 * placement.Scale + placement.Dy),
+                        Conf = b.Conf,
+                        Cls = b.Cls,
+                        Label = b.Label,
+                    };
+                    IMap frame = unplace.Then(new OffsetMap(-b.X1, -b.Y1));
+                    all.Add(f.WithBox(moved).WithFrame(frame));
+                }
+            }
+            return all;
+        }
+        catch
+        {
+            Fields.CloseAll(all);
+            throw;
         }
     }
 
@@ -1627,10 +1705,13 @@ public sealed class Recognizer : IDisposable
             ("Glare", ""), ("Blur", ""), ("PrintSpoofing", ""), ("LCDSpoofing", ""),
         ];
 
+        // Share the 896x512 resize + RGB->BGR flip + 28-tile packing between Glare and Blur
+        // (pipeline/quality.py).
+        NdArray sharedTiles = Tiles.Prepare(image);
         (string?[] labels, Exception? error) = Group.Run<string>(0,
         [
-            () => _glare.Predict(image).Label,
-            () => _blur.Predict(image).Label,
+            () => _glare.PredictFromTiles(sharedTiles, image).Label,
+            () => _blur.PredictFromTiles(sharedTiles, image).Label,
             () => _printSpoofing.Predict(image).Label,
             () => _lcdSpoofing.Predict(image).Label,
         ]);

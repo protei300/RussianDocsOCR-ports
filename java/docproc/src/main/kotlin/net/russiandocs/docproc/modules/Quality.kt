@@ -9,6 +9,8 @@ import net.russiandocs.docproc.models.Loader
 import net.russiandocs.docproc.models.Model
 import net.russiandocs.docproc.pipeline.Device
 import net.russiandocs.docproc.postprocess.ClassResult
+import net.russiandocs.docproc.tensors.Dtype
+import net.russiandocs.docproc.tensors.NdArray
 import java.io.File
 
 /** One tile's classification. */
@@ -17,21 +19,75 @@ internal data class TileVerdict(val label: String, val confidence: Double)
 /** Shared tiling for the two tile-based quality checks. */
 internal object Tiles {
 
-    private const val WINDOW_SIZE = 128
+    internal const val WINDOW_SIZE: Int = 128
+    internal const val DEFAULT_CANVAS_X: Int = 7
+    internal const val DEFAULT_CANVAS_Y: Int = 4
 
     /**
-     * Resizes to a whole number of tiles and classifies each one.
+     * Resizes [image] to `(canvasX * 128, canvasY * 128)`, swaps RGB->BGR, and packs the
+     * `canvasX * canvasY` tiles in column-major `(xStep, yStep)` order into a contiguous
+     * `[N, 128, 128, 3]` UINT8 tensor — port of `blur_detector/quality.py::prepare_quality_tiles`.
      *
      * **The colour conversion looks like a bug and is not.** The reference calls
      * `cvtColor(COLOR_BGR2RGB)` on an image that is ALREADY RGB, so what actually happens is RGB to BGR —
      * the quality classifiers see BGR. Reproduced exactly: "fixing" it would change every verdict these
      * two models produce.
-     *
-     * The iteration order is x-outer, y-inner, matching the reference. It does not affect the aggregates
-     * below, which are order-independent, but keeping it means a future per-tile stage compares without a
-     * reordering step.
+     */
+    internal fun prepare(
+        image: Image,
+        canvasX: Int = DEFAULT_CANVAS_X,
+        canvasY: Int = DEFAULT_CANVAS_Y,
+    ): NdArray {
+        val fullW = canvasX * WINDOW_SIZE
+        val fullH = canvasY * WINDOW_SIZE
+        return Io.resize(image, fullW, fullH, Interpolation.LINEAR).use { canvas ->
+            Io.toBgr(canvas).use { swapped ->
+                val pixels = swapped.toArray().data
+                val channels = swapped.channels
+                val nTiles = canvasX * canvasY
+                val tileRowBytes = WINDOW_SIZE * channels
+                val fullRowBytes = fullW * channels
+                val tileBytes = WINDOW_SIZE * tileRowBytes
+                val batch = ByteArray(nTiles * tileBytes)
+                var tileIdx = 0
+                for (xStep in 0 until canvasX) {
+                    val srcXBytes = xStep * tileRowBytes
+                    for (yStep in 0 until canvasY) {
+                        val srcY = yStep * WINDOW_SIZE
+                        val dstTileBase = tileIdx * tileBytes
+                        for (dy in 0 until WINDOW_SIZE) {
+                            val srcOff = (srcY + dy) * fullRowBytes + srcXBytes
+                            val dstOff = dstTileBase + dy * tileRowBytes
+                            System.arraycopy(pixels, srcOff, batch, dstOff, tileRowBytes)
+                        }
+                        tileIdx++
+                    }
+                }
+                NdArray(batch, intArrayOf(nTiles, WINDOW_SIZE, WINDOW_SIZE, channels), Dtype.UINT8, 1)
+            }
+        }
+    }
+
+    /** Runs one batched session call over a pre-packed `[N, 128, 128, 3]` tensor from [prepare]. */
+    internal fun classifyBatch(model: Model, tilesBatch: NdArray): List<TileVerdict> {
+        val results = model.predictBatch(tilesBatch)
+        return results.map { res ->
+            val cls = res as? ClassResult
+                ?: throw IllegalStateException(
+                    "modules: quality tile output is ${res::class.simpleName}, want ClassResult",
+                )
+            TileVerdict(cls.label, cls.confidence)
+        }
+    }
+
+    /**
+     * Resizes to a whole number of tiles and classifies each one (batched when the model accepts
+     * `[N, 128, 128, 3]` without extra padding, falling back to per-tile `predict` otherwise).
      */
     internal fun classify(model: Model, image: Image, canvasX: Int, canvasY: Int): List<TileVerdict> {
+        if (model.canBatchQuality(WINDOW_SIZE)) {
+            return classifyBatch(model, prepare(image, canvasX, canvasY))
+        }
         Io.resize(image, canvasX * WINDOW_SIZE, canvasY * WINDOW_SIZE, Interpolation.LINEAR)
             .use { canvas ->
                 Io.toBgr(canvas).use { swapped ->
@@ -68,8 +124,23 @@ public class Glare(
     private val model: Model = Loader.load(
         File(ModelPaths.resolve(root, paths, "Glare"), "ONNX").path, device, threads, root)
 
-    public fun predict(image: Image): Pair<String, Double> {
-        val tiles = Tiles.classify(model, image, CANVAS_X, CANVAS_Y)
+    public fun predict(image: Image): Pair<String, Double> =
+        aggregate(Tiles.classify(model, image, CANVAS_X, CANVAS_Y))
+
+    /** Predicts glare score from a shared `[28, 128, 128, 3]` tile batch (see [Tiles.prepare]). */
+    internal fun predictFromTiles(tilesBatch: NdArray, fallbackImage: Image? = null): Pair<String, Double> {
+        val tiles = if (model.canBatchQuality(Tiles.WINDOW_SIZE)) {
+            Tiles.classifyBatch(model, tilesBatch)
+        } else {
+            val img = requireNotNull(fallbackImage) {
+                "modules: Glare cannot batch tiles and no fallback image was supplied"
+            }
+            Tiles.classify(model, img, CANVAS_X, CANVAS_Y)
+        }
+        return aggregate(tiles)
+    }
+
+    private fun aggregate(tiles: List<TileVerdict>): Pair<String, Double> {
         require(tiles.isNotEmpty()) { "modules: Glare classified no tiles" }
 
         // Counts CLEAN tiles, so `score` is the fraction that are glared. Written as the reference writes
@@ -108,9 +179,23 @@ public class Blur(
     private val model: Model = Loader.load(
         File(ModelPaths.resolve(root, paths, "Blur"), "ONNX").path, device, threads, root)
 
-    public fun predict(image: Image): Pair<String, Double> {
-        val tiles = Tiles.classify(model, image, CANVAS_X, CANVAS_Y)
+    public fun predict(image: Image): Pair<String, Double> =
+        aggregate(Tiles.classify(model, image, CANVAS_X, CANVAS_Y))
 
+    /** Predicts blur score from a shared `[28, 128, 128, 3]` tile batch (see [Tiles.prepare]). */
+    internal fun predictFromTiles(tilesBatch: NdArray, fallbackImage: Image? = null): Pair<String, Double> {
+        val tiles = if (model.canBatchQuality(Tiles.WINDOW_SIZE)) {
+            Tiles.classifyBatch(model, tilesBatch)
+        } else {
+            val img = requireNotNull(fallbackImage) {
+                "modules: Blur cannot batch tiles and no fallback image was supplied"
+            }
+            Tiles.classify(model, img, CANVAS_X, CANVAS_Y)
+        }
+        return aggregate(tiles)
+    }
+
+    private fun aggregate(tiles: List<TileVerdict>): Pair<String, Double> {
         // **Only three of the five labels count, and the others are excluded from the DENOMINATOR too.**
         // A tile the model calls something else is not a vote for sharpness, it simply does not vote —
         // which is a different aggregate from treating it as 0.

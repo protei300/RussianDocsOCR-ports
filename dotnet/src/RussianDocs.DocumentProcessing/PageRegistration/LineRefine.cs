@@ -164,48 +164,83 @@ public static class LineRefine
             return (0, 0);
         }
 
+        for (int i = 0; i < ink.Length; i++)
+        {
+            ink[i] = ink[i] > 0 ? (byte)1 : (byte)0;
+        }
+
         Point2f centre = new(w / 2.0f, h / 2.0f);
+        using var binMat = Mat.FromPixelData(h, w, MatType.CV_8UC1, ink);
+        using var valMat = new Mat(h, w, MatType.CV_8UC1, Scalar.All(1));
+        var angleCache = new Dictionary<double, double>();
 
         double[] Score(double[] angles)
         {
             var scores = new double[angles.Length];
-            using var inkMat = Mat.FromPixelData(h, w, MatType.CV_8UC1, ink);
-            using var validMat = new Mat(h, w, MatType.CV_8UC1, Scalar.All(255));
             for (int i = 0; i < angles.Length; i++)
             {
+                double key = Math.Round(angles[i], 6, MidpointRounding.ToEven);
+                if (angleCache.TryGetValue(key, out double hit))
+                {
+                    scores[i] = hit;
+                    continue;
+                }
                 using Mat m = Cv2.GetRotationMatrix2D(centre, angles[i], 1.0);
                 using var rot = new Mat();
                 using var cnt = new Mat();
-                Cv2.WarpAffine(inkMat, rot, m, new Size(w, h), InterpolationFlags.Nearest,
+                Cv2.WarpAffine(binMat, rot, m, new Size(w, h), InterpolationFlags.Nearest,
                     BorderTypes.Constant, Scalar.All(0));
-                Cv2.WarpAffine(validMat, cnt, m, new Size(w, h), InterpolationFlags.Nearest,
+                Cv2.WarpAffine(valMat, cnt, m, new Size(w, h), InterpolationFlags.Nearest,
                     BorderTypes.Constant, Scalar.All(0));
 
-                var inkSum = new long[h];
-                var cntSum = new long[h];
-                var rotIdx = rot.GetGenericIndexer<byte>();
-                var cntIdx = cnt.GetGenericIndexer<byte>();
+                rot.GetArray(out byte[] rotB);
+                cnt.GetArray(out byte[] cntB);
+                var inkSum = new float[h];
+                var cntSum = new float[h];
+                float cmax = 0f;
                 for (int y = 0; y < h; y++)
                 {
-                    long si = 0, sc = 0;
+                    int rowStart = y * w;
+                    int si = 0, sc = 0;
                     for (int x = 0; x < w; x++)
                     {
-                        si += rotIdx[y, x];
-                        sc += cntIdx[y, x];
+                        si += rotB[rowStart + x];
+                        sc += cntB[rowStart + x];
                     }
                     inkSum[y] = si;
                     cntSum[y] = sc;
-                }
-                long cmax = cntSum.Length > 0 ? cntSum.Max() : 0;
-                var prof = new List<double>();
-                for (int y = 0; y < h; y++)
-                {
-                    if (cntSum[y] >= 0.6 * cmax)
+                    if (sc > cmax)
                     {
-                        prof.Add(inkSum[y] / (double)Math.Max(cntSum[y], 1));
+                        cmax = sc;
                     }
                 }
-                scores[i] = prof.Count > 2 ? Variance(prof) : 0.0;
+                double threshold = 0.6 * cmax;
+                var prof = new List<float>();
+                for (int y = 0; y < h; y++)
+                {
+                    if (cntSum[y] >= threshold)
+                    {
+                        prof.Add(inkSum[y] / Math.Max(cntSum[y], 1.0f));
+                    }
+                }
+                double val = 0.0;
+                if (prof.Count > 2)
+                {
+                    double mean = 0;
+                    foreach (float v in prof)
+                    {
+                        mean += v;
+                    }
+                    mean /= prof.Count;
+                    double variance = 0;
+                    foreach (float v in prof)
+                    {
+                        variance += (v - mean) * (v - mean);
+                    }
+                    val = (float)(variance / prof.Count);
+                }
+                angleCache[key] = val;
+                scores[i] = val;
             }
             return scores;
         }
@@ -232,12 +267,6 @@ public static class LineRefine
         double med = Median([.. coarse]);
         double ratio = med > 0 ? fs[jb] / med : 0.0;
         return (best, ratio);
-    }
-
-    private static double Variance(List<double> v)
-    {
-        double mean = v.Average();
-        return v.Sum(x => (x - mean) * (x - mean)) / v.Count;
     }
 
     private static int ArgMax(double[] v)

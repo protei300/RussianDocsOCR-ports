@@ -38,14 +38,25 @@ func (s *SiftDetector) Close() error { return s.sift.Close() }
 // DetectAndCompute finds keypoints and their 128-float descriptors over the whole
 // image (no mask), one []float32 row per keypoint, strongest first.
 func (s *SiftDetector) DetectAndCompute(img Image) ([]Point, [][]float32) {
-	return s.detectAndCompute(img, nil)
+	return s.detectAndCompute(img, nil, s.nfeatures)
+}
+
+// DetectAndComputeBudget is DetectAndCompute with an explicit keypoint budget override.
+func (s *SiftDetector) DetectAndComputeBudget(img Image, budget int) ([]Point, [][]float32) {
+	return s.detectAndCompute(img, nil, budget)
 }
 
 // DetectAndComputeMasked restricts detection to where mask (CV_8U, same size as img,
 // nonzero = search here) is nonzero.
 func (s *SiftDetector) DetectAndComputeMasked(img Image, mask Image) ([]Point, [][]float32) {
 	m := mask.mat
-	return s.detectAndCompute(img, &m)
+	return s.detectAndCompute(img, &m, s.nfeatures)
+}
+
+// DetectAndComputeMaskedBudget is DetectAndComputeMasked with an explicit keypoint budget override.
+func (s *SiftDetector) DetectAndComputeMaskedBudget(img Image, mask Image, budget int) ([]Point, [][]float32) {
+	m := mask.mat
+	return s.detectAndCompute(img, &m, budget)
 }
 
 // orderKeypoints is the order of detect_features: the indices of kps sorted by response
@@ -87,7 +98,7 @@ func orderKeypoints(kps []gocv.KeyPoint, budget int) []int {
 // the keypoints ordered and cut by orderKeypoints, and the descriptors of what is left. A
 // descriptor depends on its keypoint and the image alone, so describing only the survivors gives
 // the rows detectAndCompute would have kept.
-func (s *SiftDetector) detectAndCompute(img Image, mask *gocv.Mat) ([]Point, [][]float32) {
+func (s *SiftDetector) detectAndCompute(img Image, mask *gocv.Mat, budget int) ([]Point, [][]float32) {
 	raw := s.sift.Detect(img.mat)
 	if len(raw) == 0 {
 		return nil, nil
@@ -108,7 +119,7 @@ func (s *SiftDetector) detectAndCompute(img Image, mask *gocv.Mat) ([]Point, [][
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	order := orderKeypoints(raw, s.nfeatures)
+	order := orderKeypoints(raw, budget)
 	kept := make([]gocv.KeyPoint, len(order))
 	for i, j := range order {
 		kept[i] = raw[j]

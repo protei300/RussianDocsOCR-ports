@@ -71,8 +71,12 @@ func TestCheckRusSexReturnsCyrillicLetter(t *testing.T) {
 
 func TestCheckDriverClass(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"B B1 C C1 D D1 CE C1E", "BB1CC1DD1CEC1E"},
+		{"B B1 M", "B B1 M"},
+		{"B B1 C C1 D D1 CE C1E", "B B1 C C1 D D1 CE C1E"},
+		{"  B   B1  M  ", "B B1 M"},
+		{"B , B1 ; M", "B B1 M"},
 		{"A,B;C", "ABC"},
+		{"B1X C1Y", "B1 C1"},
 		{"XYZ", ""},
 		{"", ""},
 	}

@@ -191,5 +191,45 @@ public class Model internal constructor(
         return raw.mapIndexed { i, output -> post[i].apply(output, context) }
     }
 
+    /**
+     * True when the model is a single-input, single-output classifier whose input expects
+     * `[windowSize, windowSize, *]` with zero padding, so pre-packed `[N, H, W, 3]` tiles can
+     * bypass per-tile preprocessing and run in one batched session call.
+     */
+    public fun canBatchQuality(windowSize: Int): Boolean {
+        if (config.inputs.size != 1 || post.size != 1) return false
+        val inp = config.inputs[0]
+        val shape = inp.shape ?: return false
+        if (shape.size < 2 || shape[0] != windowSize || shape[1] != windowSize) return false
+        val pad = inp.paddingSize
+        return pad == null || (pad.size >= 2 && pad[0] == 0 && pad[1] == 0)
+    }
+
+    /**
+     * Runs a single-output model over a pre-packed batch tensor `[N, ...]` and postprocesses
+     * each batch row `raw[0][i]` through `post[0]`, returning `N` results in batch order.
+     */
+    public fun predictBatch(tensor: NdArray, context: Context = Context()): List<ModelResult> {
+        require(post.size == 1) {
+            "models: ${config.name} declares ${post.size} outputs, predictBatch supports 1"
+        }
+        val raw = session.run(listOf(tensor))[0]
+        require(raw.shape.isNotEmpty() && raw.shape[0] == tensor.shape[0]) {
+            "models: ${config.name} batch output shape ${NdArray.describe(raw.shape)} " +
+                "does not match batch ${tensor.shape[0]}"
+        }
+        val batchSize = raw.shape[0]
+        val rowShape = if (raw.shape.size > 1) raw.shape.copyOfRange(1, raw.shape.size) else intArrayOf(1)
+        val rowElements = raw.length / batchSize
+        val rowBytes = rowElements * raw.itemSize
+        val out = ArrayList<ModelResult>(batchSize)
+        for (i in 0 until batchSize) {
+            val sliceBytes = raw.data.copyOfRange(i * rowBytes, (i + 1) * rowBytes)
+            val slice = NdArray(sliceBytes, rowShape, raw.dtype, raw.itemSize)
+            out += post[0].apply(slice, context)
+        }
+        return out
+    }
+
     override fun close(): Unit = session.close()
 }

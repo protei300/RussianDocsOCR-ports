@@ -74,6 +74,56 @@ public class WholeLineOcrTests
         });
     }
 
+    [Test]
+    public void OcrProbs_LatinAlphabetWithSpace_MasksSpaceWhenOff_AndEmitsWhenOn()
+    {
+        // Matches models-v19 OCR/latin_accurate alphabet (space at last position, class 148).
+        const string latinAlphabet =
+            "0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~" +
+            "AÀÁÂÃĀĂÄÅǍĄBCĆČÇDĐĎEÈÉÊĒĖËĚĘFGĞĢHIıÌÍÎĪİÏǏĮJKĶLŁĹĽĻMNŃÑŇŅOÒÓÔÕŌÖŐǑPQRŔŘSŚŠȘŞTŤȚUÙÚÛŪÜŮŰǓŲVWXYÝZŹŻŽÆÞẞðØŒƏ ";
+        var allowed = new HashSet<string>(
+            ("0123456789!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+            .Select(c => c.ToString()));
+        var post = new OcrProbs(latinAlphabet, allowed, blankIndex: 0);
+
+        int classes = post.Alphabet.Count + 1;
+        int idxB = latinAlphabet.IndexOf('B') + 1;
+        int idx1 = latinAlphabet.IndexOf('1') + 1;
+        int idxM = latinAlphabet.IndexOf('M') + 1;
+        int idxSpace = latinAlphabet.IndexOf(' ') + 1;
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(post.SupportsSpace, Is.True);
+            Assert.That(classes, Is.EqualTo(149));
+            Assert.That(idxSpace, Is.EqualTo(148));
+        });
+
+        // Sequence: 'B', ' ', 'B', '1', ' ', 'M' (with blank as 2nd-best at space timesteps)
+        var data = new float[6 * classes];
+        void SetStep(int t, int top, float topVal, int second = -1, float secondVal = 0f)
+        {
+            data[t * classes + top] = topVal;
+            if (second >= 0)
+            {
+                data[t * classes + second] = secondVal;
+            }
+        }
+        SetStep(0, idxB, 0.90f);
+        SetStep(1, idxSpace, 0.65f, 0, 0.25f);
+        SetStep(2, idxB, 0.90f);
+        SetStep(3, idx1, 0.90f);
+        SetStep(4, idxSpace, 0.65f, 0, 0.25f);
+        SetStep(5, idxM, 0.90f);
+
+        var probs = NdArray.FromFloat32(data, 1, 6, classes);
+        Assert.Multiple(() =>
+        {
+            Assert.That(post.Decode(probs, allowSpace: true), Is.EqualTo("B B1 M"));
+            Assert.That(post.Decode(probs, allowSpace: false), Is.EqualTo("BB1M"));
+        });
+    }
+
     private static Image InkedLine(int width = 100, int height = 20, int step = 5)
     {
         Image img = Io.NewFilled(height, width, 235, 235, 235);
@@ -85,12 +135,13 @@ public class WholeLineOcrTests
     }
 
     private static (int DetectorCalls, int PatchCount, bool IsWholeLine, bool WordBoxesAreNull) RunSplitCase(
-        string docType, string field, bool supportsSpace, string[]? enFields = null)
+        string docType, string field, bool cyrSupportsSpace, bool latSupportsSpace = false,
+        string[]? ruFields = null, string[]? enFields = null)
     {
         int calls = 0;
         var options = new OcrOptions
         {
-            RuFields = [field],
+            RuFields = ruFields ?? [field],
             EnFields = enFields ?? [],
             NeededSplit = [field],
             NeedsLicenceRotation = false,
@@ -114,7 +165,8 @@ public class WholeLineOcrTests
             return (boxes, words);
         }
 
-        SplitOutcome outcome = SplitWords.Run([f], options, FakeSplit, docType, supportsSpace);
+        SplitOutcome outcome = SplitWords.Run([f], options, FakeSplit, docType,
+            cyrSupportsSpace, latSupportsSpace);
         try
         {
             FieldWords fw = outcome.Fields.Single(x => x.Label == field);
@@ -131,35 +183,100 @@ public class WholeLineOcrTests
     }
 
     [Test]
-    public void SpaceCapableCyrillic_BypassesWordsDetectorOnEligibleFields_AndSplitsExcludedOnes()
+    public void SpaceCapableCyrillic_BypassesWordsDetectorOnEligibleAndSnilsFields_AndSplitsExcludedOnes()
     {
         Assert.Multiple(() =>
         {
             // Eligible pure-Cyrillic multi-word fields bypass WordsDetector
-            Assert.That(RunSplitCase("INTPASSPORT", "Issue_organization_ru", supportsSpace: true),
+            Assert.That(RunSplitCase("INTPASSPORT", "Issue_organization_ru", cyrSupportsSpace: true),
                 Is.EqualTo((0, 1, true, true)));
-            Assert.That(RunSplitCase("BIRTHCERT", "Issue_organization_ru", supportsSpace: true),
+            Assert.That(RunSplitCase("BIRTHCERT", "Issue_organization_ru", cyrSupportsSpace: true),
                 Is.EqualTo((0, 1, true, true)));
-            Assert.That(RunSplitCase("STSBACK", "Special_marks", supportsSpace: true),
+            Assert.That(RunSplitCase("STSBACK", "Special_marks", cyrSupportsSpace: true),
                 Is.EqualTo((0, 1, true, true)));
 
             // supportsSpace=false (fast tier / v17) keeps WordsDetector
-            Assert.That(RunSplitCase("INTPASSPORT", "Issue_organization_ru", supportsSpace: false),
+            Assert.That(RunSplitCase("INTPASSPORT", "Issue_organization_ru", cyrSupportsSpace: false),
                 Is.EqualTo((1, 2, false, false)));
 
-            // Excluded by construction: Licence_number, SNILS, BIRTHCERT dates, en_fields
-            Assert.That(RunSplitCase("INTPASSPORT", "Licence_number", supportsSpace: true),
+            // Wave 2.1: SNILS fields (including worded dates & Licence_number) bypass WordsDetector when space-capable
+            Assert.That(RunSplitCase("SNILS", "Birth_place_ru", cyrSupportsSpace: true),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("SNILS_1996", "Birth_date", cyrSupportsSpace: true,
+                ruFields: [], enFields: ["Birth_date"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("SNILS", "Licence_number", cyrSupportsSpace: true,
+                ruFields: [], enFields: ["Licence_number"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("SNILS", "Birth_place_ru", cyrSupportsSpace: false),
                 Is.EqualTo((1, 2, false, false)));
-            Assert.That(RunSplitCase("SNILS", "Birth_place_ru", supportsSpace: true),
+
+            // Excluded by construction: non-SNILS Licence_number, BIRTHCERT dates, en_fields overlap
+            Assert.That(RunSplitCase("INTPASSPORT", "Licence_number", cyrSupportsSpace: true),
                 Is.EqualTo((1, 2, false, false)));
-            Assert.That(RunSplitCase("SNILS_1996", "Birth_place_ru", supportsSpace: true),
+            Assert.That(RunSplitCase("BIRTHCERT", "Issue_date", cyrSupportsSpace: true),
                 Is.EqualTo((1, 2, false, false)));
-            Assert.That(RunSplitCase("BIRTHCERT", "Issue_date", supportsSpace: true),
+            Assert.That(RunSplitCase("BIRTHCERT_2018", "Father_birth_date", cyrSupportsSpace: true),
                 Is.EqualTo((1, 2, false, false)));
-            Assert.That(RunSplitCase("BIRTHCERT_2018", "Father_birth_date", supportsSpace: true),
+            Assert.That(RunSplitCase("STS", "Living_region_ru", cyrSupportsSpace: true,
+                enFields: ["Living_region_ru"]),
                 Is.EqualTo((1, 2, false, false)));
-            Assert.That(RunSplitCase("STS", "Living_region_ru", supportsSpace: true, enFields: ["Living_region_ru"]),
+        });
+    }
+
+    [Test]
+    public void SpaceCapableLatin_BypassesWordsDetectorOnEligibleFields_AndSplitsExcludedOnes()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(RunSplitCase("DL_2011", "Birth_place_en", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Birth_place_en"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("DL_2011", "Birth_place_en", cyrSupportsSpace: true,
+                latSupportsSpace: false, ruFields: [], enFields: ["Birth_place_en"]),
                 Is.EqualTo((1, 2, false, false)));
+            Assert.That(RunSplitCase("DL_2011", "Driver_class", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Driver_class"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("DL_2020", "Licence_number", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Licence_number"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("EXTPASSPORT_2003", "Birth_place_en", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Birth_place_en"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("STS_1996", "Vehicle_make_en", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Vehicle_make_en"]),
+                Is.EqualTo((0, 1, true, true)));
+            Assert.That(RunSplitCase("EXTPASSPORT_2003", "Licence_number", cyrSupportsSpace: true,
+                latSupportsSpace: true, ruFields: [], enFields: ["Licence_number"]),
+                Is.EqualTo((1, 2, false, false)));
+        });
+    }
+
+    [Test]
+    public void CheckDriverClass_PreservesSpacesBetweenTokens()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(OcrCorrections.CheckDriverClass("B B1 M"), Is.EqualTo("B B1 M"));
+            Assert.That(OcrCorrections.CheckDriverClass("B1"), Is.EqualTo("B1"));
+            Assert.That(OcrCorrections.CheckDriverClass(" A  B1  X  M "), Is.EqualTo("A B1 M"));
+            Assert.That(OcrCorrections.CheckDriverClass("   "), Is.EqualTo(""));
+        });
+    }
+
+    [Test]
+    public void IntPassportOptions_RoutesNumericFieldsToCyrillic_AndLeavesOnlyMrzInEnFields()
+    {
+        OcrOptions opts = OcrOptions.For("INTPASSPORT_2011");
+        Assert.Multiple(() =>
+        {
+            Assert.That(opts.EnFields, Is.EqualTo(new[] { "MRZ" }));
+            Assert.That(opts.RuFields, Does.Contain("Issue_date"));
+            Assert.That(opts.RuFields, Does.Contain("Expiration_date"));
+            Assert.That(opts.RuFields, Does.Contain("Birth_date"));
+            Assert.That(opts.RuFields, Does.Contain("Issue_organisation_code"));
+            Assert.That(opts.RuFields, Does.Contain("Licence_number"));
         });
     }
 }

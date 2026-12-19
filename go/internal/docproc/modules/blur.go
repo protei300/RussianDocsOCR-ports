@@ -55,7 +55,27 @@ func (b *Blur) Predict(img imaging.Image) (label string, score float64, err erro
 	if err != nil {
 		return "", 0, err
 	}
+	label, score = aggregateBlur(tiles)
+	return label, score, nil
+}
 
+// PredictFromTiles predicts blur score from pre-packed 28x128x128x3 quality tiles
+// shared with Glare. Falls back to Predict(img) if batching is unavailable.
+func (b *Blur) PredictFromTiles(pre *QualityTiles, img imaging.Image) (label string, score float64, err error) {
+	var tiles []tileVerdict
+	if pre != nil && canBatchTiles(b.model) {
+		tiles, err = classifyTilesBatch(b.model, pre)
+	} else {
+		tiles, err = classifyTiles(b.model, img, blurCanvas[0], blurCanvas[1])
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	label, score = aggregateBlur(tiles)
+	return label, score, nil
+}
+
+func aggregateBlur(tiles []tileVerdict) (label string, score float64) {
 	sum, counted := 0.0, 0
 	for _, t := range tiles {
 		switch t.Label {
@@ -73,12 +93,12 @@ func (b *Blur) Predict(img imaging.Image) (label string, score float64, err erro
 		}
 	}
 	if counted == 0 {
-		return "good", 1.0, nil
+		return "good", 1.0
 	}
 	score = 1 - sum/float64(counted)
 
 	if score > blurGate {
-		return "good", score, nil
+		return "good", score
 	}
-	return "bad", score, nil
+	return "bad", score
 }

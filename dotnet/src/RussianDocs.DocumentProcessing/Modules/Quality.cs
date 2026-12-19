@@ -3,6 +3,7 @@ using RussianDocs.DocumentProcessing.Imaging;
 using RussianDocs.DocumentProcessing.Inference;
 using RussianDocs.DocumentProcessing.Models;
 using RussianDocs.DocumentProcessing.Postprocess;
+using RussianDocs.DocumentProcessing.Tensors;
 
 namespace RussianDocs.DocumentProcessing.Modules;
 
@@ -13,9 +14,13 @@ internal readonly record struct TileVerdict(string Label, double Confidence);
 internal static class Tiles
 {
     private const int WindowSize = 128;
+    internal const int DefaultCanvasX = 7;
+    internal const int DefaultCanvasY = 4;
 
     /// <summary>
-    /// Resizes to a whole number of tiles and classifies each one.
+    /// Resizes <paramref name="image"/> to <c>(canvasX * 128, canvasY * 128)</c>, swaps RGB to BGR,
+    /// and packs the tiles in column-major <c>(xStep, yStep)</c> order into a single contiguous
+    /// <c>[canvasX * canvasY, 128, 128, 3]</c> uint8 tensor. Port of <c>prepare_quality_tiles</c>.
     ///
     /// <para>
     /// **The colour conversion looks like a bug and is not.** The reference calls
@@ -23,15 +28,82 @@ internal static class Tiles
     /// RGB to BGR — the quality classifiers see BGR. Reproduced exactly: "fixing" it would change
     /// every verdict these two models produce.
     /// </para>
-    ///
-    /// <para>
-    /// The iteration order is x-outer, y-inner, matching the reference. It does not affect the
-    /// aggregates below, which are order-independent, but keeping it means a future per-tile stage
-    /// compares without a reordering step.
-    /// </para>
+    /// </summary>
+    internal static NdArray Prepare(Image image, int canvasX = DefaultCanvasX, int canvasY = DefaultCanvasY)
+    {
+        using Image canvas = Io.Resize(image, canvasX * WindowSize, canvasY * WindowSize,
+            Interpolation.Linear);
+        using Image swapped = Io.ToBgr(canvas);
+        NdArray pixels = swapped.ToArray();
+        byte[] src = pixels.Data;
+
+        int canvasW = canvasX * WindowSize;
+        int tileCount = canvasX * canvasY;
+        int tileRowBytes = WindowSize * 3;
+        int canvasRowBytes = canvasW * 3;
+        int tileBytes = WindowSize * tileRowBytes;
+        var dst = new byte[tileCount * tileBytes];
+
+        int tileIdx = 0;
+        for (int xStep = 0; xStep < canvasX; xStep++)
+        {
+            int srcColByteOffset = xStep * tileRowBytes;
+            for (int yStep = 0; yStep < canvasY; yStep++)
+            {
+                int dstTileOffset = tileIdx * tileBytes;
+                int srcYBase = yStep * WindowSize;
+                for (int dy = 0; dy < WindowSize; dy++)
+                {
+                    Buffer.BlockCopy(src, (srcYBase + dy) * canvasRowBytes + srcColByteOffset,
+                        dst, dstTileOffset + dy * tileRowBytes, tileRowBytes);
+                }
+                tileIdx++;
+            }
+        }
+        return NdArray.FromUInt8(dst, tileCount, WindowSize, WindowSize, 3);
+    }
+
+    /// <summary>
+    /// Classifies a pre-packed batch of tiles in one ONNX call when the model accepts batched
+    /// 128x128 inputs, or falls back to per-tile inference when it does not.
+    /// </summary>
+    internal static List<TileVerdict> ClassifyBatch(Model model, NdArray batch, Image? fallbackImage,
+        int canvasX = DefaultCanvasX, int canvasY = DefaultCanvasY)
+    {
+        if (model.CanBatchClassification(WindowSize))
+        {
+            IResult[] results = model.PredictBatchSingleOutput(batch);
+            var verdicts = new List<TileVerdict>(results.Length);
+            foreach (IResult r in results)
+            {
+                if (r is not ClassResult cls)
+                {
+                    throw new InvalidDataException(
+                        $"modules: quality tile output is {r.GetType().Name}, want ClassResult");
+                }
+                verdicts.Add(new TileVerdict(cls.Label, cls.Confidence));
+            }
+            return verdicts;
+        }
+        if (fallbackImage is null)
+        {
+            throw new InvalidOperationException(
+                "modules: model cannot batch quality tiles and no fallback image was supplied");
+        }
+        return Classify(model, fallbackImage, canvasX, canvasY);
+    }
+
+    /// <summary>
+    /// Resizes to a whole number of tiles and classifies each one.
     /// </summary>
     internal static List<TileVerdict> Classify(Model model, Image image, int canvasX, int canvasY)
     {
+        if (model.CanBatchClassification(WindowSize))
+        {
+            NdArray batch = Prepare(image, canvasX, canvasY);
+            return ClassifyBatch(model, batch, image, canvasX, canvasY);
+        }
+
         using Image canvas = Io.Resize(image, canvasX * WindowSize, canvasY * WindowSize,
             Interpolation.Linear);
         using Image swapped = Io.ToBgr(canvas);
@@ -73,9 +145,14 @@ public sealed class Glare : IDisposable
         => _model = Loader.Load(Path.Combine(ModelPaths.Resolve(root, paths, "Glare"), "ONNX"),
             device, threads);
 
-    public (string Label, double Score) Predict(Image image)
+    public (string Label, double Score) Predict(Image image) =>
+        Aggregate(Tiles.Classify(_model, image, Canvas[0], Canvas[1]));
+
+    internal (string Label, double Score) PredictFromTiles(NdArray tilesBatch, Image? fallbackImage = null) =>
+        Aggregate(Tiles.ClassifyBatch(_model, tilesBatch, fallbackImage, Canvas[0], Canvas[1]));
+
+    private static (string Label, double Score) Aggregate(List<TileVerdict> tiles)
     {
-        List<TileVerdict> tiles = Tiles.Classify(_model, image, Canvas[0], Canvas[1]);
         if (tiles.Count == 0)
         {
             throw new InvalidDataException("modules: Glare classified no tiles");
@@ -108,10 +185,14 @@ public sealed class Blur : IDisposable
         => _model = Loader.Load(Path.Combine(ModelPaths.Resolve(root, paths, "Blur"), "ONNX"),
             device, threads);
 
-    public (string Label, double Score) Predict(Image image)
-    {
-        List<TileVerdict> tiles = Tiles.Classify(_model, image, Canvas[0], Canvas[1]);
+    public (string Label, double Score) Predict(Image image) =>
+        Aggregate(Tiles.Classify(_model, image, Canvas[0], Canvas[1]));
 
+    internal (string Label, double Score) PredictFromTiles(NdArray tilesBatch, Image? fallbackImage = null) =>
+        Aggregate(Tiles.ClassifyBatch(_model, tilesBatch, fallbackImage, Canvas[0], Canvas[1]));
+
+    private static (string Label, double Score) Aggregate(List<TileVerdict> tiles)
+    {
         // **Only three of the five labels count, and the others are excluded from the DENOMINATOR
         // too.** A tile the model calls something else is not a vote for sharpness, it simply does
         // not vote — which is a different aggregate from treating it as 0.
