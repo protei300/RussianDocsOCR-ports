@@ -274,7 +274,7 @@ jobs:
 
   # ─── Android (:engine + :app) ──────────────────────────────────────────────
   android:
-    name: android — build, zero-INTERNET & 16 KB alignment check
+    name: android — build, unit tests, emulator smoke & APK checks
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.port == 'all' || inputs.port == 'android' }}
     runs-on: ubuntu-latest
     steps:
@@ -289,9 +289,39 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v6
 
-      - name: Build :engine AAR and arm64-v8a APKs
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Cache model weights
+        uses: actions/cache@v6
+        with:
+          path: reference/document_processing/models
+          key: models-${{ hashFiles('reference/document_processing/models.lock.json') }}
+
+      - name: Fetch pinned model weights
+        working-directory: reference
+        run: python scripts/fetch_models.py --jobs 8
+
+      - name: Enable KVM for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Unit tests, :engine AAR and arm64-v8a APKs
         working-directory: android
-        run: ./gradlew --no-daemon :engine:assembleRelease :app:assembleDebug :app:assembleRelease -PrdocsAbis=arm64
+        env:
+          RDOCS_MODELS_ROOT: ${{ github.workspace }}/reference
+        run: |
+          ./gradlew --no-daemon \
+            :engine:testDebugUnitTest \
+            :app:testDebugUnitTest \
+            :engine:assembleRelease \
+            :app:assembleDebug \
+            :app:assembleRelease \
+            -PrdocsAbis=arm64 \
+            -PrdocsRequireModels=true
 
       - name: Verify zero INTERNET permission and 16 KB APK alignment
         run: |
@@ -306,3 +336,16 @@ jobs:
           fi
           "$BUILD_TOOLS/zipalign" -c -P 16 4 "$APK"
           echo "PASS: zero INTERNET permission and 16 KB zipalign verified"
+
+      - name: Run RuntimeSmokeTest on Android emulator (XNNPACK + mmap + models)
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          RDOCS_MODELS_ROOT: ${{ github.workspace }}/reference
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          working-directory: android
+          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest -PrdocsAbis=both -PrdocsRequireModels=true "-Pandroid.testInstrumentationRunnerArguments.class=net.russiandocs.android.scanner.RuntimeSmokeTest"

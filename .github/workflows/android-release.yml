@@ -196,6 +196,25 @@ jobs:
           APK_SIZE_MB=$(python3 -c "import os; print(f'{os.path.getsize(\"$OUT/$APK_NAME\")/(1024*1024):.1f}')")
           echo "apk_size_mb=$APK_SIZE_MB" >> "$GITHUB_OUTPUT"
 
+      - name: Enable KVM for Android emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run RuntimeSmokeTest on Android emulator before publishing
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          RDOCS_MODELS_ROOT: ${{ github.workspace }}/reference
+        with:
+          api-level: 34
+          arch: x86_64
+          target: default
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          working-directory: android
+          script: ./gradlew --no-daemon :app:connectedDebugAndroidTest -PrdocsAbis=both -PrdocsRequireModels=true "-Pandroid.testInstrumentationRunnerArguments.class=net.russiandocs.android.scanner.RuntimeSmokeTest"
+
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
