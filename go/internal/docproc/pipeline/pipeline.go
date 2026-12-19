@@ -1082,9 +1082,11 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	// A date read word by word that does not convert is re-read as whole lines, when that
 	// does (_reread_dates_whole). After the stages above are emitted - they keep the split
 	// reading - and before the canonical dates, which must see the final reading.
-	if out.DatesReadWhole, err = rereadDatesWhole(fieldWords, out.Ocr, ocrOpts, r.cyr, r.lat); err != nil {
+	datesReadWhole, err := rereadDatesWhole(fieldWords, out.Ocr, ocrOpts, r.cyr, r.lat)
+	if err != nil {
 		return fail(err)
 	}
+	out.DatesReadWhole = datesReadWhole
 
 	// Canonical dates are built once, on the FINISHED dict, after the ruler cleanup:
 	// the reference's _normalize_dates runs after _ocr, which is where the cleanup
