@@ -69,7 +69,7 @@ public static class FieldQuads
         {
             Field field = fields[detection.FieldIndex];
             string label = detection.Label;
-            var toCanvas = new OffsetMap(-field.Origin.X, -field.Origin.Y);
+            IMap toCanvas = field.Frame ?? new OffsetMap(-field.Origin.X, -field.Origin.Y);
 
             Point[]? onInput = ToInput(toCanvas.ToInput(Corners.Of(0.0, 0.0, field.CutWidth, field.CutHeight))!);
             if (onInput is null)

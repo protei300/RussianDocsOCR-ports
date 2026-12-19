@@ -82,7 +82,7 @@ public sealed class SplitOutcome
     public required List<SplitDetection> Detections { get; init; }
 
     /// <summary>
-    /// Pure-Cyrillic multi-word fields read whole by space-capable Cyrillic OCR (bypassing
+    /// Multi-word fields read whole by space-capable Cyrillic or Latin OCR (bypassing
     /// <see cref="WordsDetector"/>). Passed to <see cref="Ocr.Run"/> so those fields decode with
     /// <c>allowSpace = true</c>.
     /// </summary>
@@ -164,20 +164,10 @@ public static class SplitWords
     /// </para>
     /// </summary>
     /// <summary>
-    /// Pure-Cyrillic multi-word fields read whole by <c>OCRCyrillic</c> (with space), bypassing
-    /// <see cref="WordsDetector"/>. Active only when the loaded Cyrillic engine has space in its
-    /// alphabet (<c>tier='accurate'</c> v3.1+; <c>tier='fast'</c> keeps <see cref="WordsDetector"/>).
-    /// Port of <c>FieldsStage._whole_line_ru_fields</c>.
-    ///
-    /// <para>
-    /// Exclusions by construction:
-    /// <list type="bullet">
-    /// <item>SNILS: word-index parity selects the engine per word.</item>
-    /// <item><see cref="OcrOptions.EnFields"/> / mixed-script fields.</item>
-    /// <item><c>Licence_number</c>: wide digit groups &amp; BIRTHCERT Roman-series resolver.</item>
-    /// <item>BIRTHCERT date fields: dotted underline blanks &amp; whole-line date re-read.</item>
-    /// </list>
-    /// </para>
+    /// Pure-Cyrillic multi-word fields (plus all SNILS split fields) read whole by <c>OCRCyrillic</c>
+    /// (with space), bypassing <see cref="WordsDetector"/>. Active only when the loaded Cyrillic engine
+    /// has space in its alphabet (<c>tier='accurate'</c> v3.1+; <c>tier='fast'</c> keeps
+    /// <see cref="WordsDetector"/>). Port of <c>FieldsStage._whole_line_ru_fields</c>.
     /// </summary>
     public static HashSet<string> WholeLineRuFields(OcrOptions options, string? docType, bool supportsSpace)
     {
@@ -187,12 +177,12 @@ public static class SplitWords
             return eligible;
         }
         string dt = (docType ?? "").ToUpperInvariant();
+        var splitSet = new HashSet<string>(options.NeededSplit, StringComparer.Ordinal);
         if (dt.StartsWith("SNILS", StringComparison.Ordinal))
         {
-            return eligible;
+            return splitSet;
         }
         var enSet = new HashSet<string>(options.EnFields, StringComparer.Ordinal);
-        var splitSet = new HashSet<string>(options.NeededSplit, StringComparer.Ordinal);
         bool isBirthcert = dt.Contains("BIRTHCERT", StringComparison.Ordinal);
         foreach (string field in options.RuFields)
         {
@@ -209,13 +199,48 @@ public static class SplitWords
         return eligible;
     }
 
+    /// <summary>
+    /// Pure-Latin multi-word fields read whole by <c>OCRLatin</c> (with space), bypassing
+    /// <see cref="WordsDetector"/>. Active only when the loaded Latin engine has space in its
+    /// alphabet (<c>tier='accurate'</c> v3.3+; <c>tier='fast'</c> keeps <see cref="WordsDetector"/>).
+    /// Covers <c>Birth_place_en</c>, <c>Living_region_en</c>, <c>Middle_name_en</c>,
+    /// <c>Driver_class</c>, <c>STS Vehicle_make_en</c>, plus <c>DL Licence_number</c>.
+    /// Port of <c>FieldsStage._whole_line_en_fields</c>.
+    /// </summary>
+    public static HashSet<string> WholeLineEnFields(OcrOptions options, string? docType, bool supportsSpace)
+    {
+        var eligible = new HashSet<string>(StringComparer.Ordinal);
+        if (!supportsSpace)
+        {
+            return eligible;
+        }
+        string dt = (docType ?? "").ToUpperInvariant();
+        var enSet = new HashSet<string>(options.EnFields, StringComparer.Ordinal);
+        var ruSet = new HashSet<string>(options.RuFields, StringComparer.Ordinal);
+        var splitSet = new HashSet<string>(options.NeededSplit, StringComparer.Ordinal);
+        foreach (string field in enSet)
+        {
+            if (!splitSet.Contains(field) || ruSet.Contains(field) || field == "Licence_number")
+            {
+                continue;
+            }
+            eligible.Add(field);
+        }
+        if (dt.StartsWith("DL", StringComparison.Ordinal)
+            && enSet.Contains("Licence_number") && splitSet.Contains("Licence_number"))
+        {
+            eligible.Add("Licence_number");
+        }
+        return eligible;
+    }
+
     public static SplitOutcome Run(List<Field> fields, OcrOptions options, WordsDetector words,
-        string docType, bool cyrillicSupportsSpace = false) =>
-        Run(fields, options, words.PredictTransform, docType, cyrillicSupportsSpace);
+        string docType, bool cyrillicSupportsSpace = false, bool latinSupportsSpace = false) =>
+        Run(fields, options, words.PredictTransform, docType, cyrillicSupportsSpace, latinSupportsSpace);
 
     public static SplitOutcome Run(List<Field> fields, OcrOptions options,
         Func<Image, (List<Box> Boxes, List<Image> Words)> splitPatch,
-        string docType, bool cyrillicSupportsSpace = false)
+        string docType, bool cyrillicSupportsSpace = false, bool latinSupportsSpace = false)
     {
         var flags = new SplitFlags();
 
@@ -228,8 +253,11 @@ public static class SplitWords
             .OrderBy(i => (fields[i].Box.Y1 + fields[i].Box.Y2) / 2)];
 
         HashSet<string> wholeRu = WholeLineRuFields(options, docType, cyrillicSupportsSpace);
+        HashSet<string> wholeEn = WholeLineEnFields(options, docType, latinSupportsSpace);
+        var wholeAll = new HashSet<string>(wholeRu, StringComparer.Ordinal);
+        wholeAll.UnionWith(wholeEn);
         var splitIndices = kept
-            .Where(i => options.NeedsSplit(fields[i].Box.Label) && !wholeRu.Contains(fields[i].Box.Label))
+            .Where(i => options.NeedsSplit(fields[i].Box.Label) && !wholeAll.Contains(fields[i].Box.Label))
             .ToList();
 
         // Splitting runs CONCURRENTLY across fields, one task each, capped at 8 to match the
@@ -357,7 +385,7 @@ public static class SplitWords
                 Flags = flags,
                 DateLines = dateLines,
                 Detections = detections,
-                WholeLineFields = wholeRu,
+                WholeLineFields = wholeAll,
             };
         }
         catch

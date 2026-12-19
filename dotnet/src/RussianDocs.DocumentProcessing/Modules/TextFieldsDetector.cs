@@ -2,6 +2,7 @@ using OpenCvSharp;
 using RussianDocs.DocumentProcessing.Config;
 using RussianDocs.DocumentProcessing.Imaging;
 using RussianDocs.DocumentProcessing.Inference;
+using RussianDocs.DocumentProcessing.Maps;
 using RussianDocs.DocumentProcessing.Models;
 using RussianDocs.DocumentProcessing.Postprocess;
 
@@ -12,7 +13,7 @@ namespace RussianDocs.DocumentProcessing.Modules;
 /// </summary>
 public sealed class Field(Box box, Image patch) : IDisposable
 {
-    public Box Box { get; } = box;
+    public Box Box { get; private set; } = box;
     public Image Patch { get; private set; } = patch;
 
     /// <summary>
@@ -21,6 +22,13 @@ public sealed class Field(Box box, Image patch) : IDisposable
     /// patch to the canvas is a shift by this corner.
     /// </summary>
     public (int X, int Y) Origin { get; private set; } = ((int)box.X1, (int)box.Y1);
+
+    /// <summary>
+    /// Optional explicit canvas-to-patch frame (used when the field was detected on an individual
+    /// page of a stitched spread, matching <c>FieldsStage._fields_from_pages</c>). When null, the
+    /// frame is <c>OffsetMap(-Origin.X, -Origin.Y)</c>.
+    /// </summary>
+    public IMap? Frame { get; private set; }
 
     /// <summary>Width of the patch as cut (see <see cref="Origin"/>).</summary>
     public int CutWidth { get; private set; } = patch.Width;
@@ -41,11 +49,24 @@ public sealed class Field(Box box, Image patch) : IDisposable
         return this;
     }
 
+    public Field WithBox(Box box)
+    {
+        Box = box;
+        return this;
+    }
+
+    public Field WithFrame(IMap frame)
+    {
+        Frame = frame;
+        return this;
+    }
+
     public void ReplacePatch(Image patch, int originX, int originY)
     {
         Image old = Patch;
         Patch = patch;
         Origin = (originX, originY);
+        Frame = null;
         CutWidth = patch.Width;
         CutHeight = patch.Height;
         old.Dispose();

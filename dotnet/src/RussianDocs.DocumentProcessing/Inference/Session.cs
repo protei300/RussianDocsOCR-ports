@@ -68,11 +68,10 @@ public sealed class Session : IDisposable
 
             if (intraOpThreads > 0)
             {
-                // Pinned for conformance runs. ONNX Runtime's CPU reductions split across threads,
-                // so a different thread count legitimately shifts results by ~1e-6 — inside the
-                // float tolerance, but enough to flip an argmax on near-equal values, which is an
-                // exact-match failure with no float anywhere near it.
+                // Pinned for conformance runs and for tiny quality models on CPU so they do not
+                // oversubscribe threads alongside heavier concurrent sessions (inference.py).
                 options.IntraOpNumThreads = intraOpThreads;
+                options.InterOpNumThreads = 1;
             }
 
             _session = new InferenceSession(modelPath, options);

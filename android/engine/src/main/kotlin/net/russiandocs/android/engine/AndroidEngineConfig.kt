@@ -93,7 +93,7 @@ public data class MemorySnapshot(
  *
  * When [useMmap] is true:
  * - Small metadata files (`.json`, `.yaml`, `.npz`, `.png` templates ~4.5 MB) are extracted once.
- * - `.onnx` files (177.77 MB) are NOT copied to disk; only 0-byte marker files are created so
+ * - `.onnx` files (~193 MB in models-v19) are NOT copied to disk; only 0-byte marker files are created so
  *   existing `File(dir, "model.onnx").isFile` probes succeed while `Session` maps the uncompressed
  *   `.onnx` directly from the APK via `AssetManager.openFd` + `FileChannel.map`.
  *
@@ -114,7 +114,7 @@ public object AndroidAssetsSetup {
         val t0 = System.nanoTime()
         val folderName = if (useMmap) "rdocs_mmap" else "rdocs_file"
         val targetRoot = File(context.filesDir, folderName)
-        val marker = File(targetRoot, ".prepared_v18_${if (useMmap) "mmap" else "file"}")
+        val marker = File(targetRoot, ".prepared_v19_${if (useMmap) "mmap" else "file"}")
 
         var bytesWritten = 0L
         if (forceExtract || !marker.isFile) {

@@ -83,15 +83,17 @@ func MakeOcrOptions(docType string) OcrOptions {
 			// splitting it at its filler runs would destroy the fixed 44-character
 			// layout the check digits are computed over
 			// (pipeline/options.py::OCROptionsINTPassport.en_fields).
-			EnFields: []string{"Issue_date", "Expiration_date",
-				"Birth_date", "Issue_organisation_code", "MRZ"},
-			// Licence_number is CYRILLIC-routed although it is digits only: the Latin
-			// engine reads the passport's red '3' as '8' at p=0.94..1.00, and the
-			// Cyrillic engine reads the same crops correctly (issue #12). Matches the
-			// reference, pipeline/options.py::OCROptionsINTPassport.
+			//
+			// Pure-numeric fields on the internal Russian passport (Issue_date,
+			// Expiration_date, Birth_date, Issue_organisation_code) are routed to
+			// OCRCyrillic alongside Licence_number (same precedent as issue #12 and
+			// BIRTHCERT dates): internal passports use dot-matrix / red-guilloche print
+			// that OCRCyrillic v3.1 was trained heavily on.
+			EnFields: []string{"MRZ"},
 			RuFields: []string{"Last_name_ru", "First_name_ru", "Birth_place_ru",
 				"Issue_organization_ru", "Living_region_ru", "Middle_name_ru", "Sex_ru",
-				"Licence_number"},
+				"Licence_number", "Issue_date", "Expiration_date", "Birth_date",
+				"Issue_organisation_code"},
 			NeedsLicenceRotation: true,
 		}
 	case strings.Contains(t, "extpassport"):

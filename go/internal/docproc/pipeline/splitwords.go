@@ -73,7 +73,7 @@ type FieldWords struct {
 	// is found at their boundary (GlueTornWords).
 	Lines []int
 	// WholeLine is true when this field bypassed WordsDetector and is read
-	// whole-line by a space-capable Cyrillic OCR engine (allowSpace=true).
+	// whole-line by a space-capable OCR engine (allowSpace=true).
 	WholeLine bool
 }
 
@@ -85,11 +85,14 @@ type wordSplitter interface {
 // WholeLineRuFields returns pure-Cyrillic multi-word fields read whole by space-capable
 // OCRCyrillic (with space), bypassing WordsDetector. Port of FieldsStage._whole_line_ru_fields.
 //
-// Exclusions by construction:
+// SNILS: when OCRCyrillic supports space, all SNILS fields (including worded dates like
+// '31 ОКТЯБРЯ 1998' and Licence_number) are read whole by OCRCyrillic. Legacy fast tier
+// (without space) keeps the word-index parity routing.
+//
+// Exclusions on other doc types:
 //   - supportsSpace == false (legacy models-v17 / fast tier).
-//   - SNILS: word-index parity selects the engine per word.
 //   - en_fields / mixed-script fields.
-//   - Licence_number: wide digit groups & BIRTHCERT Roman-series resolver.
+//   - Licence_number: wide digit groups (EXTPASSPORT) & BIRTHCERT Roman-series resolver.
 //   - BIRTHCERT date fields: dotted underline blanks & rereadDatesWhole.
 func WholeLineRuFields(opts OcrOptions, docType string, supportsSpace bool) map[string]bool {
 	out := map[string]bool{}
@@ -98,6 +101,9 @@ func WholeLineRuFields(opts OcrOptions, docType string, supportsSpace bool) map[
 	}
 	dt := strings.ToUpper(docType)
 	if strings.HasPrefix(dt, "SNILS") {
+		for _, f := range opts.NeededSplit {
+			out[f] = true
+		}
 		return out
 	}
 	isBirthcert := strings.Contains(dt, "BIRTHCERT")
@@ -109,6 +115,36 @@ func WholeLineRuFields(opts OcrOptions, docType string, supportsSpace bool) map[
 			continue
 		}
 		if isBirthcert && strings.Contains(strings.ToLower(f), "date") {
+			continue
+		}
+		out[f] = true
+	}
+	return out
+}
+
+// WholeLineEnFields returns pure-Latin multi-word fields read whole by space-capable
+// OCRLatin (with space), bypassing WordsDetector. Port of FieldsStage._whole_line_en_fields.
+//
+// Covers Birth_place_en, Living_region_en, Middle_name_en, Driver_class across
+// DL / EXTPASSPORT, STS Vehicle_make_en, plus DL Licence_number ('99 12 345678').
+func WholeLineEnFields(opts OcrOptions, docType string, supportsSpace bool) map[string]bool {
+	out := map[string]bool{}
+	if !supportsSpace {
+		return out
+	}
+	dt := strings.ToUpper(docType)
+	isDL := strings.HasPrefix(dt, "DL")
+	for _, f := range opts.EnFields {
+		if !contains(opts.NeededSplit, f) {
+			continue
+		}
+		if f == "Licence_number" {
+			if isDL {
+				out[f] = true
+			}
+			continue
+		}
+		if contains(opts.RuFields, f) {
 			continue
 		}
 		out[f] = true
@@ -131,7 +167,7 @@ func WholeLineRuFields(opts OcrOptions, docType string, supportsSpace bool) map[
 // docType is the BARE type ('SNILS', not 'SNILS_1996'): the gap guard compares it with
 // == 'SNILS', exactly as the OCR routing does.
 func SplitWords(fields []modules.Field, opts OcrOptions,
-	words wordSplitter, docType string, cyrSupportsSpace bool) ([]FieldWords, SplitFlags, []SplitRecord, error) {
+	words wordSplitter, docType string, cyrSupportsSpace, latSupportsSpace bool) ([]FieldWords, SplitFlags, []SplitRecord, error) {
 
 	var flags SplitFlags
 	drop := duplicateFieldIndices(fields)
@@ -161,13 +197,16 @@ func SplitWords(fields []modules.Field, opts OcrOptions,
 	})
 
 	// Word-detector calls are independent (a different crop each, one reused session)
-	// so they are dispatched as a group. Fields that need no splitting — and pure-Cyrillic
-	// text lines read directly by space-capable OCRCyrillic — need no call.
-	wholeRu := WholeLineRuFields(opts, docType, cyrSupportsSpace)
+	// so they are dispatched as a group. Fields that need no splitting — and text lines
+	// read directly by space-capable OCRCyrillic / OCRLatin — need no call.
+	wholeAll := WholeLineRuFields(opts, docType, cyrSupportsSpace)
+	for f := range WholeLineEnFields(opts, docType, latSupportsSpace) {
+		wholeAll[f] = true
+	}
 	var splitIdxs []int
 	for _, i := range kept {
 		label := fields[i].Box.Label
-		if opts.NeedsSplit(label) && !wholeRu[label] {
+		if opts.NeedsSplit(label) && !wholeAll[label] {
 			splitIdxs = append(splitIdxs, i)
 		}
 	}
@@ -303,7 +342,7 @@ func SplitWords(fields []modules.Field, opts OcrOptions,
 		pos[label] = len(out)
 		out = append(out, FieldWords{Label: label, Patches: patches,
 			WordBoxes: [][]postprocess.Box{boxes}, DateLines: dateLine, Lines: []int{len(patches)},
-			WholeLine: wholeRu[label]})
+			WholeLine: wholeAll[label]})
 	}
 
 	// What the way back needs (Pipeline._field_quads): per kept detection, in reading order, the

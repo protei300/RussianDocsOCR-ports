@@ -66,8 +66,8 @@ public class OcrEngine private constructor(
         get() = decoder.alphabet
 
     /**
-     * True when the loaded OCR model has `' '` in its alphabet (line-level Cyrillic `accurate` v3.1+);
-     * `fast` and legacy word-level models return false.
+     * True when the loaded OCR model has `' '` in its alphabet (line-level Cyrillic `accurate` v3.1+
+     * or Latin `accurate` v3.3+ in models-v19); `fast` and legacy word-level models return false.
      */
     public override val supportsSpace: Boolean
         get() = decoder.supportsSpace

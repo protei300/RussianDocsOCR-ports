@@ -100,19 +100,31 @@ public static class OcrCorrections
         return toCheck.Contains('М') ? "М" : "Ж";
     }
 
-    /// <summary>Keeps only the characters a licence class can contain.</summary>
+    /// <summary>
+    /// Keeps only valid driver-category characters, preserving word-separating spaces for
+    /// space-capable whole-line Latin OCR (e.g. <c>"B B1 M"</c> -&gt; <c>"B B1 M"</c>).
+    /// Port of <c>ocr_corrections.check_driver_class</c>.
+    /// </summary>
     public static string CheckDriverClass(string driverClass)
     {
         const string allowed = "ABCDEM1";
-        var result = new StringBuilder();
-        foreach (char c in driverClass.Replace(" ", ""))
+        var tokens = new List<string>();
+        foreach (string tok in driverClass.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
         {
-            if (allowed.Contains(c))
+            var cleaned = new StringBuilder(tok.Length);
+            foreach (char c in tok)
             {
-                result.Append(c);
+                if (allowed.Contains(c))
+                {
+                    cleaned.Append(c);
+                }
+            }
+            if (cleaned.Length > 0)
+            {
+                tokens.Add(cleaned.ToString());
             }
         }
-        return result.ToString();
+        return string.Join(" ", tokens);
     }
 
     /// <summary>

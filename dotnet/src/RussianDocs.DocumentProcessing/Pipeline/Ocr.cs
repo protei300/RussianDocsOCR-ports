@@ -35,7 +35,7 @@ public static class Ocr
             var words = new List<string>();
             // Per field, not per word: the year decides, not the word (_engine_by_year).
             string? byYear = options.EngineForYear(fw.Label, year);
-            bool allowCyrSpace = wholeLineFields is not null && wholeLineFields.Contains(fw.Label);
+            bool isWholeLine = wholeLineFields is not null && wholeLineFields.Contains(fw.Label);
             for (int i = 0; i < fw.Patches.Count; i++)
             {
                 Image patch = fw.Patches[i];
@@ -44,27 +44,24 @@ public static class Ocr
                 // checked FIRST, it overrides the lists for that year only.
                 if (byYear == "lat")
                 {
-                    words.Add(latin.FixErrors(fw.Label, latin.Predict(patch)));
+                    words.Add(latin.FixErrors(fw.Label, latin.Predict(patch, isWholeLine)));
                 }
-                // **SNILS routes by word-index PARITY, not by field semantics.** Its dates read like
-                // "26 СЕНТЯБРЯ 1997 ГОДА", so odd-indexed words go to the CYRILLIC engine even inside
-                // a date field. It looks like a bug and it is load-bearing: without it the Russian
-                // month name is decoded by the Latin engine and comes out as noise.
-                //
-                // The order of these branches is the reference's, and it matters — the parity rule is
-                // checked BEFORE the date rule, or SNILS months would be routed as dates.
-                else if (byYear == "cyr" || (docType == "SNILS" && i % 2 == 1)
-                    || Array.IndexOf(options.RuFields, fw.Label) >= 0)
+                // **SNILS routes whole-line fields to Cyrillic when space-capable, and otherwise by
+                // word-index PARITY** (its worded dates send odd-indexed words to Cyrillic).
+                // Checked BEFORE the date rule, or SNILS dates/months would be routed to Latin.
+                else if (byYear == "cyr" || Array.IndexOf(options.RuFields, fw.Label) >= 0
+                    || (docType == "SNILS" && isWholeLine)
+                    || (docType == "SNILS" && i % 2 == 1))
                 {
-                    words.Add(cyrillic.FixErrors(fw.Label, cyrillic.Predict(patch, allowCyrSpace)));
+                    words.Add(cyrillic.FixErrors(fw.Label, cyrillic.Predict(patch, isWholeLine)));
                 }
                 else if (fw.Label.Contains("date", StringComparison.OrdinalIgnoreCase))
                 {
-                    words.Add(latin.FixErrors(fw.Label, latin.Predict(patch)));
+                    words.Add(latin.FixErrors(fw.Label, latin.Predict(patch, isWholeLine)));
                 }
                 else if (Array.IndexOf(options.EnFields, fw.Label) >= 0)
                 {
-                    string text = latin.FixErrors(fw.Label, latin.Predict(patch));
+                    string text = latin.FixErrors(fw.Label, latin.Predict(patch, isWholeLine));
                     if (fw.Label == "MRZ")
                     {
                         // `i` is the line's index within the field: the MRZ is never split, so its

@@ -140,10 +140,10 @@ public object LineDewarp {
                 labels.release(); stats.release(); centroids.release()
                 count
             }
-            val binF = FloatArray(h * w)
+            val binU8Bytes = ByteArray(h * w)
             run {
                 val bin = ByteArray(h * w); binary8.get(0, 0, bin)
-                for (i in bin.indices) binF[i] = if (bin[i].toInt() != 0) 1.0f else 0.0f
+                for (i in bin.indices) binU8Bytes[i] = if (bin[i].toInt() != 0) 1 else 0
             }
             binary8.release()
             val centre = CvPoint(w / 2.0, h / 2.0)
@@ -152,104 +152,119 @@ public object LineDewarp {
                     max(2, (cwv * LineRefine.PROFILE_SCALE).toInt()), max(2, (chv * LineRefine.PROFILE_SCALE).toInt()))
             }
 
-            fun score(angles: DoubleArray): Array<DoubleArray> {
-                val out = Array(angles.size) { DoubleArray(boxes.size) }
-                val binMat = Mat(h, w, CvType.CV_32F); binMat.put(0, 0, binF)
-                val validMat = Mat(h, w, CvType.CV_32F, org.opencv.core.Scalar(1.0))
+            val binMat = Mat(h, w, CvType.CV_8UC1)
+            binMat.put(0, 0, binU8Bytes)
+            val validMat = Mat(h, w, CvType.CV_8UC1, org.opencv.core.Scalar(1.0))
+            // Cache per unique angle: overlapping fine windows (and integer angles already scored
+            // in the coarse pass) reuse their rotated projection scores bit-exact.
+            val angleCache = HashMap<Long, DoubleArray>()
+            val rotBytes = ByteArray(h * w)
+            val cntBytes = ByteArray(h * w)
+            val rotC = IntArray(h * w)
+            val cntC = IntArray(h * w)
+
+            fun scoreOne(angle: Double): DoubleArray {
+                val key = Math.round(angle * 1_000_000.0)
+                angleCache[key]?.let { return it }
+                val m = Imgproc.getRotationMatrix2D(centre, angle, 1.0)
+                val rot = Mat(); val cnt = Mat()
+                val rowOut = DoubleArray(boxes.size)
                 try {
-                    for (ai in angles.indices) {
-                        val m = Imgproc.getRotationMatrix2D(centre, angles[ai], 1.0)
-                        val rot = Mat(); val cnt = Mat()
-                        try {
-                            Imgproc.warpAffine(binMat, rot, m, Size(w.toDouble(), h.toDouble()),
-                                Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
-                            Imgproc.warpAffine(validMat, cnt, m, Size(w.toDouble(), h.toDouble()),
-                                Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
-                            // row-wise cumulative sums along x, so each cell's row sum is a difference of
-                            // two lookups instead of a fresh scan — `rot_c`/`cnt_c`.
-                            val rotF = FloatArray(h * w); rot.get(0, 0, rotF)
-                            val cntF = FloatArray(h * w); cnt.get(0, 0, cntF)
-                            val rotC = Array(h) { DoubleArray(w) }
-                            val cntC = Array(h) { DoubleArray(w) }
-                            for (row in 0 until h) {
-                                var rs = 0.0; var cs = 0.0
-                                for (col in 0 until w) {
-                                    rs += rotF[row * w + col]; cs += cntF[row * w + col]
-                                    rotC[row][col] = rs; cntC[row][col] = cs
-                                }
-                            }
-                            for (j in boxes.indices) {
-                                val (bx, by, bw, bh) = boxes[j]
-                                val x2 = min(bx + bw, w) - 1
-                                val yTop = by; val yBot = min(by + bh, h)
-                                var cmax = 0.0
-                                val ink = DoubleArray(yBot - yTop)
-                                val cnt2 = DoubleArray(yBot - yTop)
-                                for (row in yTop until yBot) {
-                                    val inkV = rotC[row][x2] - (if (bx > 0) rotC[row][bx - 1] else 0.0)
-                                    val cntV = cntC[row][x2] - (if (bx > 0) cntC[row][bx - 1] else 0.0)
-                                    ink[row - yTop] = inkV
-                                    cnt2[row - yTop] = cntV
-                                    if (cntV > cmax) cmax = cntV
-                                }
-                                if (cmax <= 0) continue
-                                val prof = ArrayList<Double>()
-                                for (row in ink.indices) {
-                                    if (cnt2[row] >= 0.6 * cmax) prof += ink[row] / max(cnt2[row], 1.0)
-                                }
-                                out[ai][j] = if (prof.size > 2) variance(prof) else 0.0
-                            }
-                        } finally {
-                            rot.release(); cnt.release(); m.release()
+                    Imgproc.warpAffine(binMat, rot, m, Size(w.toDouble(), h.toDouble()),
+                        Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
+                    Imgproc.warpAffine(validMat, cnt, m, Size(w.toDouble(), h.toDouble()),
+                        Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
+                    // row-wise cumulative sums along x in int32, so each cell's row sum is a difference
+                    // of two lookups instead of a fresh scan — `rot_c`/`cnt_c`.
+                    rot.get(0, 0, rotBytes)
+                    cnt.get(0, 0, cntBytes)
+                    for (row in 0 until h) {
+                        val rowBase = row * w
+                        var rs = 0; var cs = 0
+                        for (col in 0 until w) {
+                            val idx = rowBase + col
+                            rs += rotBytes[idx].toInt() and 0xFF
+                            cs += cntBytes[idx].toInt() and 0xFF
+                            rotC[idx] = rs; cntC[idx] = cs
                         }
                     }
+                    for (j in boxes.indices) {
+                        val (bx, by, bw, bh) = boxes[j]
+                        val x2 = min(bx + bw, w) - 1
+                        val yTop = by; val yBot = min(by + bh, h)
+                        var cmax = 0.0
+                        val ink = DoubleArray(yBot - yTop)
+                        val cnt2 = DoubleArray(yBot - yTop)
+                        for (row in yTop until yBot) {
+                            val rowBase = row * w
+                            val inkV = (rotC[rowBase + x2] - (if (bx > 0) rotC[rowBase + bx - 1] else 0)).toDouble()
+                            val cntV = (cntC[rowBase + x2] - (if (bx > 0) cntC[rowBase + bx - 1] else 0)).toDouble()
+                            ink[row - yTop] = inkV
+                            cnt2[row - yTop] = cntV
+                            if (cntV > cmax) cmax = cntV
+                        }
+                        if (cmax <= 0) continue
+                        val prof = ArrayList<Double>()
+                        for (row in ink.indices) {
+                            if (cnt2[row] >= 0.6 * cmax) prof += ink[row] / max(cnt2[row], 1.0)
+                        }
+                        rowOut[j] = if (prof.size > 2) variance(prof) else 0.0
+                    }
                 } finally {
-                    binMat.release(); validMat.release()
+                    rot.release(); cnt.release(); m.release()
                 }
-                return out
+                angleCache[key] = rowOut
+                return rowOut
             }
 
-            val coarse = score(LineRefine.PROFILE_COARSE)
-            val fineAngles = DoubleArray((2.0 / LineRefine.PROFILE_FINE_STEP).toInt() + 1) {
-                -1.0 + it * LineRefine.PROFILE_FINE_STEP
-            }
-            val peaks = IntArray(boxes.size) { -1 }
-            for (j in boxes.indices) {
-                var ib = 0
-                for (i in 1 until coarse.size) if (coarse[i][j] > coarse[ib][j]) ib = i
-                peaks[j] = if (ib == 0 || ib == coarse.size - 1 || coarse[ib][j] <= 0) -1 else ib
-            }
-            val fineCache = HashMap<Int, Array<DoubleArray>>()
-            for (ib in peaks.toSet()) {
-                if (ib < 0) continue
-                val angles = DoubleArray(fineAngles.size) { LineRefine.PROFILE_COARSE[ib] + fineAngles[it] }
-                fineCache[ib] = score(angles)
-            }
-            val results = ArrayList<Pair<Double, Double>>(boxes.size)
-            for (j in boxes.indices) {
-                val ib = peaks[j]
-                if (ib < 0) {
-                    results += 0.0 to 0.0
-                    continue
+            fun score(angles: DoubleArray): Array<DoubleArray> =
+                Array(angles.size) { ai -> scoreOne(angles[ai]) }
+
+            try {
+                val coarse = score(LineRefine.PROFILE_COARSE)
+                val fineAngles = DoubleArray((2.0 / LineRefine.PROFILE_FINE_STEP).toInt() + 1) {
+                    -1.0 + it * LineRefine.PROFILE_FINE_STEP
                 }
-                val fs = DoubleArray(fineAngles.size) { fineCache[ib]!![it][j] }
-                var jb = 0
-                for (i in 1 until fs.size) if (fs[i] > fs[jb]) jb = i
-                var best = LineRefine.PROFILE_COARSE[ib] + fineAngles[jb]
-                if (jb in 1 until fs.size - 1) {
-                    val y0v = fs[jb - 1]; val y1v = fs[jb]; val y2v = fs[jb + 1]
-                    val den = y0v - 2 * y1v + y2v
-                    if (den < 0) best += LineRefine.PROFILE_FINE_STEP * 0.5 * (y0v - y2v) / den
+                val peaks = IntArray(boxes.size) { -1 }
+                for (j in boxes.indices) {
+                    var ib = 0
+                    for (i in 1 until coarse.size) if (coarse[i][j] > coarse[ib][j]) ib = i
+                    peaks[j] = if (ib == 0 || ib == coarse.size - 1 || coarse[ib][j] <= 0) -1 else ib
                 }
-                var med = 0.0
-                run {
-                    val col = DoubleArray(coarse.size) { coarse[it][j] }
-                    col.sort()
-                    med = if (col.size % 2 == 1) col[col.size / 2] else (col[col.size / 2 - 1] + col[col.size / 2]) / 2.0
+                val fineCache = HashMap<Int, Array<DoubleArray>>()
+                for (ib in peaks.toSet()) {
+                    if (ib < 0) continue
+                    val angles = DoubleArray(fineAngles.size) { LineRefine.PROFILE_COARSE[ib] + fineAngles[it] }
+                    fineCache[ib] = score(angles)
                 }
-                results += best to (if (med > 0) fs[jb] / med else 0.0)
+                val results = ArrayList<Pair<Double, Double>>(boxes.size)
+                for (j in boxes.indices) {
+                    val ib = peaks[j]
+                    if (ib < 0) {
+                        results += 0.0 to 0.0
+                        continue
+                    }
+                    val fs = DoubleArray(fineAngles.size) { fineCache[ib]!![it][j] }
+                    var jb = 0
+                    for (i in 1 until fs.size) if (fs[i] > fs[jb]) jb = i
+                    var best = LineRefine.PROFILE_COARSE[ib] + fineAngles[jb]
+                    if (jb in 1 until fs.size - 1) {
+                        val y0v = fs[jb - 1]; val y1v = fs[jb]; val y2v = fs[jb + 1]
+                        val den = y0v - 2 * y1v + y2v
+                        if (den < 0) best += LineRefine.PROFILE_FINE_STEP * 0.5 * (y0v - y2v) / den
+                    }
+                    var med = 0.0
+                    run {
+                        val col = DoubleArray(coarse.size) { coarse[it][j] }
+                        col.sort()
+                        med = if (col.size % 2 == 1) col[col.size / 2] else (col[col.size / 2 - 1] + col[col.size / 2]) / 2.0
+                    }
+                    results += best to (if (med > 0) fs[jb] / med else 0.0)
+                }
+                return results
+            } finally {
+                binMat.release(); validMat.release()
             }
-            return results
         } finally {
             small.release()
         }

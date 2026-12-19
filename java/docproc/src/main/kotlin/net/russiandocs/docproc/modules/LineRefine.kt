@@ -162,82 +162,93 @@ public object LineRefine {
             }
             labels.release(); stats.release(); centroids.release()
 
-            val binF = FloatArray(h * w)
+            val binU8Bytes = ByteArray(h * w)
             run {
                 val bin = ByteArray(h * w)
                 binary8.get(0, 0, bin)
-                for (i in bin.indices) binF[i] = if (bin[i].toInt() != 0) 1.0f else 0.0f
+                for (i in bin.indices) binU8Bytes[i] = if (bin[i].toInt() != 0) 1 else 0
             }
             binary8.release()
             val centre = CvPoint(w / 2.0, h / 2.0)
 
+            val binMat = Mat(h, w, CvType.CV_8UC1)
+            binMat.put(0, 0, binU8Bytes)
+            val validMat = Mat(h, w, CvType.CV_8UC1, org.opencv.core.Scalar(1.0))
+            val angleCache = HashMap<Long, Double>()
+            val rotBytes = ByteArray(h * w)
+            val cntBytes = ByteArray(h * w)
+
             fun score(angles: DoubleArray): DoubleArray {
                 val out = DoubleArray(angles.size)
-                val binMat = Mat(h, w, CvType.CV_32F)
-                binMat.put(0, 0, binF)
-                val validMat = Mat(h, w, CvType.CV_32F, org.opencv.core.Scalar(1.0))
-                try {
-                    for (ai in angles.indices) {
-                        val m = Imgproc.getRotationMatrix2D(centre, angles[ai], 1.0)
-                        val rot = Mat()
-                        val cnt = Mat()
-                        try {
-                            Imgproc.warpAffine(binMat, rot, m, Size(w.toDouble(), h.toDouble()),
-                                Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
-                            Imgproc.warpAffine(validMat, cnt, m, Size(w.toDouble(), h.toDouble()),
-                                Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
-                            val rotF = FloatArray(h * w)
-                            val cntF = FloatArray(h * w)
-                            rot.get(0, 0, rotF)
-                            cnt.get(0, 0, cntF)
-                            val lines = if (axis == 1) h else w
-                            val perLine = if (axis == 1) w else h
-                            val ink = DoubleArray(lines)
-                            val count = DoubleArray(lines)
-                            for (li in 0 until lines) {
-                                var si = 0.0
-                                var sc = 0.0
-                                for (pj in 0 until perLine) {
-                                    val idx = if (axis == 1) li * w + pj else pj * w + li
-                                    si += rotF[idx]
-                                    sc += cntF[idx]
-                                }
-                                ink[li] = si
-                                count[li] = sc
-                            }
-                            val cmax = count.maxOrNull() ?: 0.0
-                            val prof = ArrayList<Double>()
-                            for (li in 0 until lines) {
-                                if (count[li] >= 0.6 * cmax) {
-                                    prof += ink[li] / max(count[li], 1.0)
-                                }
-                            }
-                            out[ai] = if (prof.size > 2) variance(prof) else 0.0
-                        } finally {
-                            rot.release(); cnt.release(); m.release()
-                        }
+                for (ai in angles.indices) {
+                    val angle = angles[ai]
+                    val key = Math.round(angle * 1_000_000.0)
+                    val hit = angleCache[key]
+                    if (hit != null) {
+                        out[ai] = hit
+                        continue
                     }
-                } finally {
-                    binMat.release(); validMat.release()
+                    val m = Imgproc.getRotationMatrix2D(centre, angle, 1.0)
+                    val rot = Mat()
+                    val cnt = Mat()
+                    val value = try {
+                        Imgproc.warpAffine(binMat, rot, m, Size(w.toDouble(), h.toDouble()),
+                            Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
+                        Imgproc.warpAffine(validMat, cnt, m, Size(w.toDouble(), h.toDouble()),
+                            Imgproc.INTER_NEAREST, Core.BORDER_CONSTANT, org.opencv.core.Scalar(0.0))
+                        rot.get(0, 0, rotBytes)
+                        cnt.get(0, 0, cntBytes)
+                        val lines = if (axis == 1) h else w
+                        val perLine = if (axis == 1) w else h
+                        val ink = DoubleArray(lines)
+                        val count = DoubleArray(lines)
+                        for (li in 0 until lines) {
+                            var si = 0
+                            var sc = 0
+                            for (pj in 0 until perLine) {
+                                val idx = if (axis == 1) li * w + pj else pj * w + li
+                                si += rotBytes[idx].toInt() and 0xFF
+                                sc += cntBytes[idx].toInt() and 0xFF
+                            }
+                            ink[li] = si.toDouble()
+                            count[li] = sc.toDouble()
+                        }
+                        val cmax = count.maxOrNull() ?: 0.0
+                        val prof = ArrayList<Double>()
+                        for (li in 0 until lines) {
+                            if (count[li] >= 0.6 * cmax) {
+                                prof += ink[li] / max(count[li], 1.0)
+                            }
+                        }
+                        if (prof.size > 2) variance(prof) else 0.0
+                    } finally {
+                        rot.release(); cnt.release(); m.release()
+                    }
+                    angleCache[key] = value
+                    out[ai] = value
                 }
                 return out
             }
 
-            val coarse = score(PROFILE_COARSE)
-            val ib = argmax(coarse)
-            if (ib == 0 || ib == PROFILE_COARSE.size - 1 || coarse[ib] <= 0) return 0.0 to 0.0
-            val fine = fineRange(PROFILE_COARSE[ib] - 1.0, PROFILE_COARSE[ib] + 1.001, PROFILE_FINE_STEP)
-            val fs = score(fine)
-            val jb = argmax(fs)
-            var best = fine[jb]
-            if (jb in 1 until fine.size - 1) {
-                val y0 = fs[jb - 1]; val y1 = fs[jb]; val y2 = fs[jb + 1]
-                val den = y0 - 2 * y1 + y2
-                if (den < 0) best += PROFILE_FINE_STEP * 0.5 * (y0 - y2) / den
+            try {
+                val coarse = score(PROFILE_COARSE)
+                val ib = argmax(coarse)
+                if (ib == 0 || ib == PROFILE_COARSE.size - 1 || coarse[ib] <= 0) return 0.0 to 0.0
+                val fine = fineRange(PROFILE_COARSE[ib] - 1.0, PROFILE_COARSE[ib] + 1.001, PROFILE_FINE_STEP)
+                val fs = score(fine)
+                val jb = argmax(fs)
+                var best = fine[jb]
+                if (jb in 1 until fine.size - 1) {
+                    val y0 = fs[jb - 1]; val y1 = fs[jb]; val y2 = fs[jb + 1]
+                    val den = y0 - 2 * y1 + y2
+                    if (den < 0) best += PROFILE_FINE_STEP * 0.5 * (y0 - y2) / den
+                }
+                val med = median(coarse)
+                val ratio = if (med > 0) fs[jb] / med else 0.0
+                return best to ratio
+            } finally {
+                binMat.release(); validMat.release()
             }
-            val med = median(coarse)
-            val ratio = if (med > 0) fs[jb] / med else 0.0
-            return best to ratio
         } finally {
             small.release()
         }

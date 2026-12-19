@@ -102,7 +102,7 @@ func newOcrEngine(root string, paths *config.ModelPaths, format string,
 func (e *OcrEngine) Close() error { return e.model.Close() }
 
 // SupportsSpace reports whether the loaded OCR model has ' ' in its alphabet
-// (line-level accurate v3.1+); fast remains word-level without space.
+// (line-level accurate Cyrillic v3.1+ / Latin v3.3+); fast remains word-level without space.
 func (e *OcrEngine) SupportsSpace() bool {
 	if e == nil || e.model == nil {
 		return false

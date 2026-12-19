@@ -3,6 +3,7 @@ package net.russiandocs.docproc.modules
 import net.russiandocs.docproc.imaging.Image
 import net.russiandocs.docproc.imaging.Io
 import net.russiandocs.docproc.imaging.Pt
+import net.russiandocs.docproc.tensors.PyNum
 import org.opencv.calib3d.Calib3d
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -151,6 +152,21 @@ internal object Homography {
         )
     }
 
+    fun invertOrNull(m: Array<DoubleArray>): Array<DoubleArray>? {
+        val a = m[0][0]; val b = m[0][1]; val c = m[0][2]
+        val d = m[1][0]; val e = m[1][1]; val f = m[1][2]
+        val g = m[2][0]; val h = m[2][1]; val i = m[2][2]
+        val det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+        if (!det.isFinite() || det == 0.0) return null
+        val inv = 1.0 / det
+        val out = arrayOf(
+            doubleArrayOf((e * i - f * h) * inv, (c * h - b * i) * inv, (b * f - c * e) * inv),
+            doubleArrayOf((f * g - d * i) * inv, (a * i - c * g) * inv, (c * d - a * f) * inv),
+            doubleArrayOf((d * h - e * g) * inv, (b * g - a * h) * inv, (a * e - b * d) * inv),
+        )
+        return if (out.all { row -> row.all { it.isFinite() } }) out else null
+    }
+
     fun fromMat(m: Mat): Array<DoubleArray> {
         val out = Array(3) { DoubleArray(3) }
         val buf = DoubleArray(3)
@@ -218,6 +234,16 @@ public class PageRegistrar(
         public const val MAX_COARSE_CANDIDATES: Int = 2
         public const val GOOD_COARSE_INLIERS: Int = 20
         public const val PAGE_MARGIN_FRAC: Double = 0.03
+
+        // Fast quad-first cascade for unclipped two-page passport spreads (`page_registration.py`).
+        public const val QUAD_FAST_SCALE: Double = 0.75
+        public const val QUAD_FAST_BUDGET: Int = 2500
+        public const val QUAD_FAST_MIN_INLIERS: Int = 12
+        public const val QUAD_FAST_GOOD_INLIERS: Int = 24
+        public const val QUAD_FAST_RADIUS_FULL: Double = 90.0
+        public const val QUAD_FAST_REPROJ_FULL: Double = 3.0
+        public const val QUAD_FAST_MIN_IOU: Double = 0.70
+        public const val QUAD_FAST_MAX_CORNER_SHIFT: Double = 130.0
     }
 
     private val doc = docType.uppercase()
@@ -230,6 +256,19 @@ public class PageRegistrar(
     public val margin: Int
     public val outW: Int
     public val outH: Int
+    private var quadFastCtx: QuadFastCtx? = null
+
+    private class ScaledRef(val tpl: PageTemplate, val desc: Mat?, val pts: Array<Pt>)
+    private class QuadFastCtx(
+        val hw: Int,
+        val hh: Int,
+        val corners: Array<Pt>,
+        val pages: List<Pair<String, List<ScaledRef>>>,
+    ) : AutoCloseable {
+        override fun close() {
+            pages.forEach { (_, srefs) -> srefs.forEach { it.desc?.release() } }
+        }
+    }
 
     init {
         val root = net.russiandocs.docproc.config.ModelPaths.root()
@@ -264,6 +303,215 @@ public class PageRegistrar(
     }
 
     public val pageNames: List<String> get() = pages.map { it.first }
+
+    // ------------------------------------------------------------------ fast quad-first cascade
+
+    /** Lazily build 0.75x template descriptors for the fast quad-first cascade. `_get_quad_fast_ctx`. */
+    @Synchronized
+    private fun getQuadFastCtx(): QuadFastCtx {
+        quadFastCtx?.let { return it }
+        val scale = QUAD_FAST_SCALE
+        val hw = PyNum.roundHalfEvenToInt(pageW * scale)
+        val hh = PyNum.roundHalfEvenToInt(pageH * scale)
+        val corners = arrayOf(
+            Pt(0.0, 0.0), Pt(hw.toDouble(), 0.0),
+            Pt(hw.toDouble(), hh.toDouble()), Pt(0.0, hh.toDouble()),
+        )
+        val pagesS = ArrayList<Pair<String, List<ScaledRef>>>(pages.size)
+        for ((pname, refs) in pages) {
+            val srefs = ArrayList<ScaledRef>(refs.size)
+            for (tpl in refs) {
+                val hg = Mat()
+                val hm = Mat()
+                try {
+                    Imgproc.resize(tpl.gray, hg, Size(hw.toDouble(), hh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                    Imgproc.resize(tpl.mask, hm, Size(hw.toDouble(), hh.toDouble()), 0.0, 0.0, Imgproc.INTER_NEAREST)
+                    val features = SiftFeatures.detect(sift, hg, hm, QUAD_FAST_BUDGET)
+                    val kp = features.keypoints
+                    val pts = Array(kp.size) { Pt(kp[it].pt.x.toFloat().toDouble(), kp[it].pt.y.toFloat().toDouble()) }
+                    srefs += ScaledRef(tpl, features.descriptors, pts)
+                } finally {
+                    hg.release(); hm.release()
+                }
+            }
+            pagesS += pname to srefs
+        }
+        return QuadFastCtx(hw, hh, corners, pagesS).also { quadFastCtx = it }
+    }
+
+    /** `_match_scaled`: ratio test + spatial filter + USAC_MAGSAC (5000 iters) at 0.75x scale. */
+    private fun matchScaled(
+        tdesc: Mat?,
+        tpts: Array<Pt>,
+        kp: Array<org.opencv.core.KeyPoint>,
+        desc: Mat?,
+        radius: Double,
+        reproj: Double,
+    ): Triple<Array<DoubleArray>?, Int, List<Pt>?> {
+        if (tdesc == null || desc == null || desc.rows() < 8 || tdesc.rows() < 8) {
+            return Triple(null, 0, null)
+        }
+        val knn = ArrayList<MatOfDMatch>()
+        matcher.knnMatch(tdesc, desc, knn, 2)
+        val good = ArrayList<DMatch>()
+        for (m in knn) {
+            val arr = m.toArray()
+            if (arr.size == 2 && arr[0].distance < RATIO_TEST * arr[1].distance) good += arr[0]
+        }
+        knn.forEach { it.release() }
+        if (good.size < 8) return Triple(null, good.size, null)
+        var src = Array(good.size) { Pt(kp[good[it].trainIdx].pt.x.toFloat().toDouble(), kp[good[it].trainIdx].pt.y.toFloat().toDouble()) }
+        var dst = Array(good.size) { tpts[good[it].queryIdx] }
+        var dispX = FloatArray(src.size) { src[it].x.toFloat() - dst[it].x.toFloat() }
+        var dispY = FloatArray(src.size) { src[it].y.toFloat() - dst[it].y.toFloat() }
+        val roughLimit = 2.5 * radius
+        val rough = src.indices.filter { kotlin.math.sqrt(dispX[it] * dispX[it] + dispY[it] * dispY[it]) < roughLimit }
+        if (rough.size >= 6) {
+            val mx = median(rough.map { dispX[it].toDouble() }).toFloat()
+            val my = median(rough.map { dispY[it].toDouble() }).toFloat()
+            dispX = FloatArray(src.size) { dispX[it] - mx }
+            dispY = FloatArray(src.size) { dispY[it] - my }
+        }
+        val keep = src.indices.filter { kotlin.math.sqrt(dispX[it] * dispX[it] + dispY[it] * dispY[it]) < radius }
+        if (keep.size < 8) return Triple(null, keep.size, null)
+        src = Array(keep.size) { src[keep[it]] }
+        dst = Array(keep.size) { dst[keep[it]] }
+
+        val srcMat = MatOfPoint2f(*src.map { CvPoint(it.x, it.y) }.toTypedArray())
+        val dstMat = MatOfPoint2f(*dst.map { CvPoint(it.x, it.y) }.toTypedArray())
+        val maskMat = Mat()
+        try {
+            val hMat = Calib3d.findHomography(srcMat, dstMat, Calib3d.USAC_MAGSAC, reproj, maskMat, 5000, 0.999)
+            if (hMat == null || hMat.empty() || maskMat.empty()) {
+                return Triple(null, 0, null)
+            }
+            val maskArr = ByteArray(maskMat.rows())
+            maskMat.get(0, 0, maskArr)
+            val hArr = Homography.fromMat(hMat)
+            hMat.release()
+            val inlierPts = ArrayList<Pt>()
+            for (i in maskArr.indices) if (maskArr[i].toInt() != 0) inlierPts += dst[i]
+            return Triple(hArr, inlierPts.size, inlierPts)
+        } finally {
+            srcMat.release(); dstMat.release(); maskMat.release()
+        }
+    }
+
+    /**
+     * Confirm two unclipped Borders quads directly at 0.75x canonical scale. Port of `_try_quad_first`.
+     *
+     * Avoids running full-frame SIFT on the 1500 px photo and two 1000x704 refinements when Borders
+     * already produced two clean page quads. Rejects any clipped quad or any page whose residual
+     * homography shifts any of the four corners past [QUAD_FAST_MAX_CORNER_SHIFT] or yields
+     * `quadIou < QUAD_FAST_MIN_IOU`, falling back to full [register].
+     */
+    internal fun tryQuadFirst(gray: Mat, quads: List<Array<Pt>>): List<PageRegistration>? {
+        if (pages.size != 2 || quads.size != 2 || refitRounds > 0) {
+            return null
+        }
+        val hImg = gray.rows()
+        val wImg = gray.cols()
+        val ordered = ArrayList<Pair<Int, Array<Pt>>>(2)
+        for (qi in quads.indices) {
+            val q = Array(4) { Pt(quads[qi][it].x.toFloat().toDouble(), quads[qi][it].y.toFloat().toDouble()) }
+            val clipped = q.any { it.x <= 1.0 || it.y <= 1.0 || it.x >= wImg - 2 || it.y >= hImg - 2 }
+            if (clipped) return null
+            ordered += qi to orderPoints(q)
+        }
+        ordered.sortBy { item -> item.second.map { it.y }.average() }
+
+        val scale = QUAD_FAST_SCALE
+        val ctx = getQuadFastCtx()
+        val sInv = arrayOf(
+            doubleArrayOf(1.0 / scale, 0.0, 0.0),
+            doubleArrayOf(0.0, 1.0 / scale, 0.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
+        val radius = QUAD_FAST_RADIUS_FULL * scale
+        val reproj = QUAD_FAST_REPROJ_FULL * scale
+        val minSpread = MIN_SPREAD_PX * scale
+
+        val results = ArrayList<PageRegistration>(2)
+        for (ti in 0 until 2) {
+            val (qi, qOrd) = ordered[ti]
+            val (pname, srefs) = ctx.pages[ti]
+            val hQ = perspectiveTransform(qOrd, ctx.corners)
+            val hQMat = Homography.toMat(hQ)
+            val patch = Mat()
+            val features = try {
+                Imgproc.warpPerspective(
+                    gray, patch, hQMat, Size(ctx.hw.toDouble(), ctx.hh.toDouble()),
+                    Imgproc.INTER_LINEAR, Core.BORDER_REPLICATE,
+                )
+                SiftFeatures.detect(sift, patch, null, QUAD_FAST_BUDGET)
+            } finally {
+                hQMat.release(); patch.release()
+            }
+            var bestInl = -1
+            var bestHFull: Array<DoubleArray>? = null
+            var bestRIdx = 0
+            var bestQuadFull: Array<Pt>? = null
+            try {
+                val kp = features.keypoints
+                val desc = features.descriptors
+                for (rIdx in srefs.indices) {
+                    val sref = srefs[rIdx]
+                    val (hRes, inl, pts) = matchScaled(sref.desc, sref.pts, kp, desc, radius, reproj)
+                    if (hRes == null || inl < QUAD_FAST_MIN_INLIERS || pts == null || pts.size < 4) {
+                        continue
+                    }
+                    val spanX = pts.maxOf { it.x } - pts.minOf { it.x }
+                    val spanY = pts.maxOf { it.y } - pts.minOf { it.y }
+                    if (spanX < minSpread || spanY < minSpread) {
+                        continue
+                    }
+                    val hResInv = Homography.invertOrNull(hRes) ?: continue
+                    val mc = Array(4) { i ->
+                        val p = Homography.apply(hResInv, ctx.corners[i])
+                        Pt(p.x.toFloat().toDouble(), p.y.toFloat().toDouble())
+                    }
+                    if (mc.any { !it.x.isFinite() || !it.y.isFinite() }) {
+                        continue
+                    }
+                    var maxShift = 0.0
+                    for (i in 0 until 4) {
+                        val dx = mc[i].x.toFloat() - ctx.corners[i].x.toFloat()
+                        val dy = mc[i].y.toFloat() - ctx.corners[i].y.toFloat()
+                        val d = kotlin.math.sqrt(dx * dx + dy * dy).toDouble()
+                        if (d > maxShift) maxShift = d
+                    }
+                    val shiftFull = maxShift / scale
+                    if (shiftFull > QUAD_FAST_MAX_CORNER_SHIFT) {
+                        continue
+                    }
+                    val hFull = Homography.mul(Homography.mul(sInv, hRes), hQ)
+                    val quadFull = sref.tpl.quadInImage(hFull)
+                    if (!saneQuad(quadFull, hImg, wImg, polygonArea(qOrd))) {
+                        continue
+                    }
+                    if (quadIou(qOrd, quadFull) < QUAD_FAST_MIN_IOU) {
+                        continue
+                    }
+                    if (bestHFull == null || inl > bestInl) {
+                        bestInl = inl
+                        bestHFull = hFull
+                        bestRIdx = rIdx
+                        bestQuadFull = quadFull
+                    }
+                    if (inl >= QUAD_FAST_GOOD_INLIERS) {
+                        break
+                    }
+                }
+            } finally {
+                features.close()
+            }
+            if (bestHFull == null || bestQuadFull == null) {
+                return null
+            }
+            results += PageRegistration(pname, bestHFull, bestInl, "quadfast$qi", bestQuadFull, bestRIdx)
+        }
+        return results
+    }
 
     // ------------------------------------------------------------------ matching
 
@@ -467,11 +715,15 @@ public class PageRegistrar(
         val gray = Mat()
         try {
             Imgproc.cvtColor(imgRgb.mat, gray, Imgproc.COLOR_RGB2GRAY)
+            val q = quads ?: emptyList()
+            val fast = tryQuadFirst(gray, q)
+            if (fast != null) {
+                return fast
+            }
             val h = gray.rows(); val w = gray.cols()
             val features = SiftFeatures.detect(sift, gray, null, nfeatures)
             val kp = features.keypoints
             val descMat = features.descriptors ?: Mat()
-            val q = quads ?: emptyList()
             val quadFeats = q.map { featuresInQuad(kp, descMat, it, h, w) }
 
             val results = MutableList(pages.size) { PageRegistration(pages[it].first) }
@@ -749,6 +1001,8 @@ public class PageRegistrar(
     }
 
     override fun close() {
+        quadFastCtx?.close()
+        quadFastCtx = null
         pages.forEach { (_, refs) -> refs.forEach { it.close() } }
         matcher.clear()
     }

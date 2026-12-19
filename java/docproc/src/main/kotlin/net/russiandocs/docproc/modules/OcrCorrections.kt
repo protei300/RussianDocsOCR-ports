@@ -69,10 +69,25 @@ public object OcrCorrections {
         return if (toCheck.contains('М')) "М" else "Ж"
     }
 
-    /** Keeps only the characters a licence class can contain. */
+    private val WHITESPACE = Regex("""\s+""")
+
+    /**
+     * Keeps only valid driver-category characters, preserving word-separating spaces for
+     * space-capable whole-line Latin OCR (e.g. `"B B1 M"` -> `"B B1 M"`). Port of
+     * `ocr_corrections.check_driver_class`.
+     */
     public fun checkDriverClass(driverClass: String): String {
         val allowed = "ABCDEM1"
-        return driverClass.replace(" ", "").filter { it in allowed }
+        val trimmed = driverClass.trim()
+        if (trimmed.isEmpty()) return ""
+        val tokens = ArrayList<String>()
+        for (tok in WHITESPACE.split(trimmed)) {
+            val cleaned = tok.filter { it in allowed }
+            if (cleaned.isNotEmpty()) {
+                tokens += cleaned
+            }
+        }
+        return tokens.joinToString(" ")
     }
 
     /**

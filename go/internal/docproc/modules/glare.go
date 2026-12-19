@@ -55,6 +55,25 @@ func (g *Glare) Predict(img imaging.Image) (label string, score float64, err err
 	if err != nil {
 		return "", 0, err
 	}
+	return aggregateGlare(tiles)
+}
+
+// PredictFromTiles predicts glare score from pre-packed 28x128x128x3 quality tiles
+// shared with Blur. Falls back to Predict(img) if batching is unavailable.
+func (g *Glare) PredictFromTiles(pre *QualityTiles, img imaging.Image) (label string, score float64, err error) {
+	var tiles []tileVerdict
+	if pre != nil && canBatchTiles(g.model) {
+		tiles, err = classifyTilesBatch(g.model, pre)
+	} else {
+		tiles, err = classifyTiles(g.model, img, glareCanvas[0], glareCanvas[1])
+	}
+	if err != nil {
+		return "", 0, err
+	}
+	return aggregateGlare(tiles)
+}
+
+func aggregateGlare(tiles []tileVerdict) (label string, score float64, err error) {
 	if len(tiles) == 0 {
 		return "", 0, fmt.Errorf("modules: Glare classified no tiles")
 	}
