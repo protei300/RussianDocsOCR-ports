@@ -110,7 +110,8 @@ public class ProgressStageSink(
             stage == "quality" -> 0.42f to "Проверка качества и подлинности..."
             stage == "borders.segments" -> 0.56f to "Выравнивание границ документа..."
             stage == "fields.bbox" -> 0.70f to "Поиск текстовых полей..."
-            stage == "quads" || stage.startsWith("words.") -> 0.80f to "Разбиение полей на слова..."
+            stage.startsWith("words.") -> 0.78f to "Разбиение полей на слова..."
+            stage == "quads" -> 0.82f to "Подготовка областей к чтению..."
             stage == "join" || stage.startsWith("ocr.") -> 0.92f to "Распознавание текста (OCR)..."
             stage == "checks" -> 0.98f to "Проверка контрольных сумм..."
             else -> null
