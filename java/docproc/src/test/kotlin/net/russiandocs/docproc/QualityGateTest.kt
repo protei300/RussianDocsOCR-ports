@@ -263,14 +263,14 @@ class QualityGateTest {
                 infoCells = 200,
                 glareMap = FloatArray(32 * 32) { 0.05f },
             )
-            val surnameBox = net.russiandocs.docproc.postprocess.Box(
-                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
-                score = 0.95, cls = 0, label = "Last_name_ru",
-            )
-            val faceBox = net.russiandocs.docproc.postprocess.Box(
-                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
-                score = 0.95, cls = 1, label = "Face",
-            )
+            val surnameBox = net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 330.0; y1 = 185.0; x2 = 470.0; y2 = 225.0
+                conf = 0.95; cls = 0; label = "Last_name_ru"
+            }
+            val faceBox = net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 330.0; y1 = 185.0; x2 = 470.0; y2 = 225.0
+                conf = 0.95; cls = 1; label = "Face"
+            }
 
             val base = QualityGate.evaluate(
                 docImg = doc,
@@ -316,10 +316,10 @@ class QualityGateTest {
         wPatch.setTo(Scalar(250.0, 250.0, 250.0))
         wPatch.release()
         Image.wrap(whiteMat).use { whiteDoc ->
-            val surnameBox = net.russiandocs.docproc.postprocess.Box(
-                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
-                score = 0.95, cls = 0, label = "Last_name_ru",
-            )
+            val surnameBox = net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 330.0; y1 = 185.0; x2 = 470.0; y2 = 225.0
+                conf = 0.95; cls = 0; label = "Last_name_ru"
+            }
             val cleanQn = QualityNetResult(
                 valid = true,
                 blurRisk = 0.04,
