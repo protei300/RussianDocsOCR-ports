@@ -1,0 +1,184 @@
+package net.russiandocs.android.scanner
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.ByteBuffer
+
+class ActivePadCaptureTest {
+
+    private class FakeHardware(override val hasFlashUnit: Boolean = true) : ActivePadHardware {
+        var torchOn: Boolean = false
+        var aeLocked: Boolean = false
+        var torchTransitions: MutableList<Boolean> = mutableListOf()
+        var failOnTorch: Boolean = false
+
+        override fun setTorch(enabled: Boolean) {
+            if (failOnTorch && enabled) throw IllegalStateException("Torch busy")
+            torchOn = enabled
+            torchTransitions += enabled
+        }
+
+        override fun setAeLock(locked: Boolean) {
+            aeLocked = locked
+        }
+    }
+
+    private fun makeFrame(
+        ts: Long,
+        baseLuma: Double,
+        clippedIndices: Set<Int> = emptySet(),
+        rows: Int = 6,
+        cols: Int = 6,
+    ): LumaGridFrame {
+        val n = rows * cols
+        val means = DoubleArray(n) { idx -> if (idx in clippedIndices) 252.0 else baseLuma }
+        val clips = BooleanArray(n) { idx -> idx in clippedIndices }
+        return LumaGridFrame(ts, rows, cols, means, clips)
+    }
+
+    @Test
+    fun paperDocumentBurstMeasuresStrongDiffuseTorchResponseAndRestoresHardware() {
+        val hw = FakeHardware()
+        val sm = ActivePadStateMachine(hw)
+
+        assertNull(sm.start(1000L))
+        assertEquals(ActivePadState.BASELINE, sm.state)
+        assertTrue(hw.aeLocked)
+        assertFalse(hw.torchOn)
+
+        // OFF1, OFF2 -> turns torch ON
+        assertNull(sm.onFrame(makeFrame(1060L, 110.0)))
+        assertNull(sm.onFrame(makeFrame(1120L, 111.0)))
+        assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
+        assertTrue(hw.torchOn)
+
+        // Transient frame during settle (< 180 ms) must be skipped
+        assertNull(sm.onFrame(makeFrame(1220L, 145.0)))
+        assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
+
+        // Settled ON1, ON2 with diffuse +42 luma rise and 4 specular-glare cover windows masked out
+        val glareWins = setOf(14, 15, 20, 21)
+        assertNull(sm.onFrame(makeFrame(1320L, 152.0, clippedIndices = glareWins)))
+        assertEquals(ActivePadState.MEASURE_ON, sm.state)
+        assertNull(sm.onFrame(makeFrame(1380L, 153.0, clippedIndices = glareWins)))
+        assertEquals(ActivePadState.RECOVERY, sm.state)
+        assertFalse(hw.torchOn)
+
+        // Recovery OFF3 after >= 120 ms settle
+        val res = sm.onFrame(makeFrame(1540L, 111.5))
+        assertNotNull(res)
+        assertEquals(ActivePadStatus.OBSERVED, res!!.status)
+        assertEquals(ActivePadState.DONE, sm.state)
+        assertFalse(hw.torchOn)
+        assertFalse(hw.aeLocked)
+        assertEquals(listOf(true, false), hw.torchTransitions)
+
+        val m = res.metrics!!
+        assertEquals(32, m.validWindows)
+        assertEquals(36, m.totalWindows)
+        assertTrue("Expected diffuse torchDeltaLuma >= 40, got ${m.torchDeltaLuma}", m.torchDeltaLuma >= 40.0)
+        assertTrue("Expected high torchSnr >= 20, got ${m.torchSnr}", m.torchSnr >= 20.0)
+        assertTrue(m.offOffMad <= 2.0)
+        assertTrue(m.recoveryError <= 2.0)
+        assertTrue(m.durationMs <= 1500L)
+    }
+
+    @Test
+    fun selfEmissiveScreenShowsNearZeroDiffuseDeltaUnderSameStableBurst() {
+        val hw = FakeHardware()
+        val sm = ActivePadStateMachine(hw)
+        assertNull(sm.start(0L))
+        assertNull(sm.onFrame(makeFrame(50L, 140.0)))
+        assertNull(sm.onFrame(makeFrame(100L, 140.5)))
+        assertNull(sm.onFrame(makeFrame(300L, 142.0))) // ON1: self-emissive display barely rises
+        assertNull(sm.onFrame(makeFrame(360L, 142.0))) // ON2
+        val res = sm.onFrame(makeFrame(520L, 140.5))!!
+        assertEquals(ActivePadStatus.OBSERVED, res.status)
+        assertTrue(res.metrics!!.torchDeltaLuma < 3.0)
+    }
+
+    @Test
+    fun gatesNoTorchMotionSaturationRecoveryAndHard1500MsTimeoutSafely() {
+        // 1. No torch -> immediate NOT_APPLICABLE_NO_TORCH without touching hardware
+        val noFlash = FakeHardware(hasFlashUnit = false)
+        val smNoFlash = ActivePadStateMachine(noFlash)
+        val rNoFlash = smNoFlash.start(0L)!!
+        assertEquals(ActivePadStatus.NOT_APPLICABLE_NO_TORCH, rNoFlash.status)
+        assertFalse(noFlash.torchOn)
+        assertFalse(noFlash.aeLocked)
+
+        // 2. Strong hand motion between OFF1 and OFF2 -> INCONCLUSIVE_MOTION
+        val hwMot = FakeHardware()
+        val smMot = ActivePadStateMachine(hwMot)
+        smMot.start(0L)
+        smMot.onFrame(makeFrame(50L, 100.0))
+        smMot.onFrame(makeFrame(100L, 125.0)) // 25 luma jump!
+        smMot.onFrame(makeFrame(300L, 160.0))
+        smMot.onFrame(makeFrame(360L, 161.0))
+        val rMot = smMot.onFrame(makeFrame(520L, 101.0))!!
+        assertEquals(ActivePadStatus.INCONCLUSIVE_MOTION, rMot.status)
+        assertFalse(hwMot.torchOn)
+        assertFalse(hwMot.aeLocked)
+
+        // 3. Blanket specular glare covering >24/36 windows -> INCONCLUSIVE_SATURATED
+        val hwSat = FakeHardware()
+        val smSat = ActivePadStateMachine(hwSat)
+        smSat.start(0L)
+        smSat.onFrame(makeFrame(50L, 110.0))
+        smSat.onFrame(makeFrame(100L, 110.5))
+        val heavyGlare = (0 until 30).toSet()
+        smSat.onFrame(makeFrame(300L, 150.0, clippedIndices = heavyGlare))
+        smSat.onFrame(makeFrame(360L, 150.0, clippedIndices = heavyGlare))
+        val rSat = smSat.onFrame(makeFrame(520L, 110.0))!!
+        assertEquals(ActivePadStatus.INCONCLUSIVE_SATURATED, rSat.status)
+
+        // 4. Hard 1500 ms timeout while torch is ON must unconditionally turn torch OFF and unlock AE
+        val hwTo = FakeHardware()
+        val smTo = ActivePadStateMachine(hwTo)
+        smTo.start(1000L)
+        smTo.onFrame(makeFrame(1050L, 110.0))
+        smTo.onFrame(makeFrame(1100L, 110.0))
+        assertTrue(hwTo.torchOn)
+        val rTo = smTo.onFrame(makeFrame(2501L, 150.0))!!
+        assertEquals(ActivePadStatus.INCONCLUSIVE_TIMEOUT, rTo.status)
+        assertFalse(hwTo.torchOn)
+        assertFalse(hwTo.aeLocked)
+
+        // 5. Cancel mid-burst must also turn torch OFF and unlock AE
+        val hwCancel = FakeHardware()
+        val smCancel = ActivePadStateMachine(hwCancel)
+        smCancel.start(0L)
+        smCancel.onFrame(makeFrame(50L, 110.0))
+        smCancel.onFrame(makeFrame(100L, 110.0))
+        assertTrue(hwCancel.torchOn)
+        val rCancel = smCancel.cancel()
+        assertEquals(ActivePadStatus.CANCELLED, rCancel.status)
+        assertFalse(hwCancel.torchOn)
+        assertFalse(hwCancel.aeLocked)
+    }
+
+    @Test
+    fun yPlaneSamplerComputesWindowMeansAndSpecularClipMask() {
+        val w = 120
+        val h = 120
+        val buf = ByteBuffer.allocate(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                // Top-left inner quadrant blown out to 252, rest at 100
+                val v = if (x < 60 && y < 60) 252 else 100
+                buf.put(v.toByte())
+            }
+        }
+        buf.flip()
+        val grid = ActivePadSampler.sampleLumaGrid(buf, w, h, w, 1, timestampMs = 42L, rows = 4, cols = 4)
+        assertEquals(16, grid.windowCount)
+        assertTrue(grid.windowClipped[0]) // top-left inner window is saturated
+        assertEquals(252.0, grid.windowMean[0], 1e-3)
+        assertFalse(grid.windowClipped[15]) // bottom-right inner window is clean 100
+        assertEquals(100.0, grid.windowMean[15], 1e-3)
+    }
+}
