@@ -228,6 +228,7 @@ fun ScanHomeScreen(
     cameraController: CameraCaptureController,
     resolvedProfile: ResolvedRuntimeProfile,
     showDemoButton: Boolean,
+    showDiagnostics: Boolean = false,
     linkingContext: LinkingContext? = null,
     onCancelLinking: () -> Unit = {},
     onRequestCameraPermission: () -> Unit,
@@ -238,6 +239,8 @@ fun ScanHomeScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    var lastPadResult by remember { mutableStateOf<ActivePadResult?>(null) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -284,10 +287,41 @@ fun ScanHomeScreen(
             onRequestPermission = onRequestCameraPermission,
             onPhotoCaptured = onPhotoCaptured,
             onCameraError = onCameraError,
+            showAdminPadTest = showDiagnostics,
+            onActivePadResult = { lastPadResult = it },
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
         )
+
+        if (showDiagnostics && lastPadResult != null) {
+            val padRes = lastPadResult!!
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = formatActivePadSummary(padRes),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { lastPadResult = null },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text("×")
+                    }
+                }
+            }
+        }
 
         Row(
             modifier = Modifier.fillMaxWidth(),

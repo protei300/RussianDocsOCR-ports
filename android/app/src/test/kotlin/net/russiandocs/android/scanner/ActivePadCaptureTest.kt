@@ -85,6 +85,10 @@ class ActivePadCaptureTest {
         assertTrue(m.offOffMad <= 2.0)
         assertTrue(m.recoveryError <= 2.0)
         assertTrue(m.durationMs <= 1500L)
+        val summary = formatActivePadSummary(res)
+        assertTrue(summary.startsWith("PAD=OBSERVED"))
+        assertTrue(summary.contains("ΔL=+"))
+        assertTrue(summary.contains("wins=32/36"))
     }
 
     @Test

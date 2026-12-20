@@ -3,6 +3,12 @@ package net.russiandocs.android.scanner
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CaptureRequest
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -67,6 +73,7 @@ import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 internal enum class LivePreviewHint(val label: String, val isReady: Boolean) {
@@ -136,9 +143,40 @@ internal fun analyzePreviewYPlane(
 
 class CameraCaptureController {
     internal var captureAction: (() -> Unit)? = null
+    internal var activePadAction: (() -> Unit)? = null
 
     fun takePhoto() {
         captureAction?.invoke()
+    }
+
+    fun runActivePadTest() {
+        activePadAction?.invoke()
+    }
+}
+
+@OptIn(ExperimentalCamera2Interop::class)
+private class CameraXActivePadHardware(
+    private val camera: Camera,
+) : ActivePadHardware {
+    override val hasFlashUnit: Boolean
+        get() = camera.cameraInfo.hasFlashUnit()
+
+    override fun setTorch(enabled: Boolean) {
+        camera.cameraControl.enableTorch(enabled)
+    }
+
+    override fun setAeLock(locked: Boolean) {
+        runCatching {
+            val c2 = Camera2CameraControl.from(camera.cameraControl)
+            if (locked) {
+                val opts = CaptureRequestOptions.Builder()
+                    .setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, true)
+                    .build()
+                c2.setCaptureRequestOptions(opts)
+            } else {
+                c2.clearCaptureRequestOptions()
+            }
+        }
     }
 }
 
@@ -150,6 +188,8 @@ fun DocumentCameraCard(
     onRequestPermission: () -> Unit,
     onPhotoCaptured: (ByteArray) -> Unit,
     onCameraError: (String) -> Unit,
+    showAdminPadTest: Boolean = false,
+    onActivePadResult: (ActivePadResult) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -160,6 +200,8 @@ fun DocumentCameraCard(
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
     var liveHint by remember { mutableStateOf<LivePreviewHint?>(null) }
+    var padRunning by remember { mutableStateOf(false) }
+    val activePadRef = remember { AtomicReference<ActivePadStateMachine?>(null) }
 
     LaunchedEffect(focusTapOffset) {
         if (focusTapOffset != null) {
@@ -173,6 +215,7 @@ fun DocumentCameraCard(
     val lastAnalysisNs = remember { AtomicLong(0L) }
     DisposableEffect(Unit) {
         onDispose {
+            activePadRef.getAndSet(null)?.cancel()
             executor.shutdown()
             analysisExecutor.shutdown()
         }
@@ -219,20 +262,41 @@ fun DocumentCameraCard(
                                 .also { analysis ->
                                     analysis.setAnalyzer(analysisExecutor) { proxy ->
                                         try {
-                                            val nowNs = System.nanoTime()
-                                            val prevNs = lastAnalysisNs.get()
-                                            if (nowNs - prevNs >= 330_000_000L && lastAnalysisNs.compareAndSet(prevNs, nowNs)) {
-                                                val yPlane = proxy.planes.firstOrNull()
-                                                if (yPlane != null) {
-                                                    val hint = analyzePreviewYPlane(
-                                                        yBuffer = yPlane.buffer.duplicate(),
-                                                        width = proxy.width,
-                                                        height = proxy.height,
-                                                        rowStride = yPlane.rowStride,
-                                                        pixelStride = yPlane.pixelStride,
-                                                    )
+                                            val yPlane = proxy.planes.firstOrNull()
+                                            val padSm = activePadRef.get()
+                                            if (padSm != null && yPlane != null) {
+                                                val grid = ActivePadSampler.sampleLumaGrid(
+                                                    yPlane = yPlane.buffer.duplicate(),
+                                                    width = proxy.width,
+                                                    height = proxy.height,
+                                                    rowStride = yPlane.rowStride,
+                                                    pixelStride = yPlane.pixelStride,
+                                                    timestampMs = SystemClock.elapsedRealtime(),
+                                                )
+                                                val padResult = padSm.onFrame(grid)
+                                                if (padResult != null) {
+                                                    activePadRef.compareAndSet(padSm, null)
                                                     ContextCompat.getMainExecutor(context).execute {
-                                                        liveHint = hint
+                                                        padRunning = false
+                                                        torchEnabled = false
+                                                        onActivePadResult(padResult)
+                                                    }
+                                                }
+                                            } else {
+                                                val nowNs = System.nanoTime()
+                                                val prevNs = lastAnalysisNs.get()
+                                                if (nowNs - prevNs >= 330_000_000L && lastAnalysisNs.compareAndSet(prevNs, nowNs)) {
+                                                    if (yPlane != null) {
+                                                        val hint = analyzePreviewYPlane(
+                                                            yBuffer = yPlane.buffer.duplicate(),
+                                                            width = proxy.width,
+                                                            height = proxy.height,
+                                                            rowStride = yPlane.rowStride,
+                                                            pixelStride = yPlane.pixelStride,
+                                                        )
+                                                        ContextCompat.getMainExecutor(context).execute {
+                                                            liveHint = hint
+                                                        }
                                                     }
                                                 }
                                             }
@@ -252,7 +316,26 @@ fun DocumentCameraCard(
                 )
             }
 
-            DisposableEffect(imageCapture) {
+            fun triggerActivePadBurst() {
+                val cam = cameraRef ?: return
+                if (activePadRef.get() != null) return
+                // Ensure baseline starts with torch OFF
+                if (torchEnabled) {
+                    torchEnabled = false
+                    cam.cameraControl.enableTorch(false)
+                }
+                val sm = ActivePadStateMachine(CameraXActivePadHardware(cam))
+                val immediate = sm.start(SystemClock.elapsedRealtime())
+                if (immediate != null) {
+                    onActivePadResult(immediate)
+                } else {
+                    padRunning = true
+                    activePadRef.set(sm)
+                }
+            }
+
+            DisposableEffect(imageCapture, cameraRef) {
+                controller.activePadAction = { triggerActivePadBurst() }
                 controller.captureAction = {
                     imageCapture.takePicture(
                         executor,
@@ -280,7 +363,10 @@ fun DocumentCameraCard(
                         },
                     )
                 }
-                onDispose { controller.captureAction = null }
+                onDispose {
+                    controller.captureAction = null
+                    controller.activePadAction = null
+                }
             }
 
             AndroidView(
@@ -391,11 +477,31 @@ fun DocumentCameraCard(
                 }
             }
 
+            if (showAdminPadTest && hasFlash) {
+                Surface(
+                    onClick = { if (!padRunning && !isCapturing) controller.runActivePadTest() },
+                    shape = RoundedCornerShape(50),
+                    color = if (padRunning) Color(0xFFD97706) else Color.Black.copy(alpha = 0.56f),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(12.dp),
+                ) {
+                    Text(
+                        text = if (padRunning) "PAD…" else "PAD",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    )
+                }
+            }
+
             if (hasFlash) {
                 IconButton(
                     onClick = {
-                        torchEnabled = !torchEnabled
-                        cameraRef?.cameraControl?.enableTorch(torchEnabled)
+                        if (!padRunning) {
+                            torchEnabled = !torchEnabled
+                            cameraRef?.cameraControl?.enableTorch(torchEnabled)
+                        }
                     },
                     modifier = Modifier
                         .align(Alignment.TopEnd)

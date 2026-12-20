@@ -151,6 +151,7 @@ class MainActivity : ComponentActivity() {
                                     cameraController = cameraController,
                                     resolvedProfile = resolvedProfile,
                                     showDemoButton = BuildConfig.DEBUG,
+                                    showDiagnostics = viewModel.showDiagnostics,
                                     linkingContext = linkingContext,
                                     onCancelLinking = { viewModel.cancelLinking() },
                                     onRequestCameraPermission = {

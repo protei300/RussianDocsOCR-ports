@@ -387,3 +387,21 @@ class ActivePadStateMachine(
         return if (sorted.size % 2 == 1) sorted[mid] else 0.5 * (sorted[mid - 1] + sorted[mid])
     }
 }
+
+fun formatActivePadSummary(result: ActivePadResult): String {
+    val m = result.metrics ?: return "PAD: ${result.status.name} · ${result.reason}"
+    val sign = if (m.torchDeltaLuma >= 0.0) "+" else ""
+    return String.format(
+        java.util.Locale.US,
+        "PAD=%s · ΔL=%s%.1f · SNR=%.1f · off=%.1f · rec=%.1f · wins=%d/%d · %dms",
+        result.status.name,
+        sign,
+        m.torchDeltaLuma,
+        m.torchSnr,
+        m.offOffMad,
+        m.recoveryError,
+        m.validWindows,
+        m.totalWindows,
+        m.durationMs,
+    )
+}
