@@ -11,12 +11,19 @@ import kotlin.math.min
  * Implements Section 2.2 of the Two-Professors Document PAD consensus:
  * `PRECHECK -> BASELINE (OFF1, OFF2) -> TORCH_SETTLE -> MEASURE_ON (ON1, ON2) -> RECOVERY (OFF3) -> DECIDE`.
  *
+ * Physical exposure invariance (validated on OnePlus CPH2573):
+ * - Some OEM Camera2 stacks reset `CONTROL_AE_LOCK` when `enableTorch(true)` toggles the LED,
+ *   causing AE to slash exposure on reflective paper (making raw `ON - OFF` near zero while `OFF3`
+ *   drops sharply).
+ * - We therefore combine (1) manual `AE_MODE_OFF` lock to baseline `(exposureTimeNs, iso)` when
+ *   available, AND (2) per-frame `TotalCaptureResult` exposure-gain normalization:
+ *   `radiance = luma / ((exposureTimeNs / 1e6) * iso)`, yielding `radianceRatio = rad(ON) / rad(OFF)`
+ *   which directly measures true physical scene reflectance increase even if an OEM ignores AE lock.
+ *
  * Safety invariants:
  * - Hard wall-clock timeout of [ActivePadConfig.maxDurationMs] (1500 ms) — never auto-extends.
- * - Torch is unconditionally switched off and AE lock released on every exit path
- *   (completion, timeout, cancel, or hardware error).
- * - Specular cover-glare windows (`luma >= 242` or clipped) are masked out before computing
- *   diffuse torch response; if too few valid windows remain, returns [ActivePadStatus.INCONCLUSIVE_SATURATED].
+ * - Torch is unconditionally switched off and AE/manual exposure options cleared on every exit path.
+ * - Specular cover-glare windows (`luma >= 242` or clipped) are masked out before computing response.
  */
 enum class ActivePadState {
     IDLE,
@@ -43,17 +50,20 @@ interface ActivePadHardware {
     val hasFlashUnit: Boolean
     fun setTorch(enabled: Boolean)
     fun setAeLock(locked: Boolean)
+    fun lockManualExposure(exposureTimeNs: Long, iso: Int): Boolean = false
+    fun clearExposureOverride() = setAeLock(false)
 }
 
 data class ActivePadConfig(
     val maxDurationMs: Long = 1500L,
     val torchSettleMs: Long = 180L,
-    val recoverySettleMs: Long = 120L,
+    val recoverySettleMs: Long = 150L,
     val gridRows: Int = 6,
     val gridCols: Int = 6,
     val maxOffOffMad: Double = 8.0,
     val maxOnOnMad: Double = 10.0,
     val maxRecoveryError: Double = 10.0,
+    val maxRecoveryRadianceDev: Double = 0.22,
     val specularMaskLuma: Double = 242.0,
     val minValidWindows: Int = 12,
 )
@@ -64,8 +74,19 @@ data class LumaGridFrame(
     val cols: Int,
     val windowMean: DoubleArray,
     val windowClipped: BooleanArray,
+    val exposureTimeNs: Long? = null,
+    val iso: Int? = null,
 ) {
     val windowCount: Int get() = rows * cols
+
+    /** Linear exposure-gain proxy `(exposureMs * iso)` when Camera2 metadata is available. */
+    val exposureGain: Double?
+        get() {
+            val exp = exposureTimeNs ?: return null
+            val sens = iso ?: return null
+            if (exp <= 0L || sens <= 0) return null
+            return (exp.toDouble() / 1_000_000.0) * sens.toDouble()
+        }
 }
 
 data class ActivePadMetrics(
@@ -78,6 +99,10 @@ data class ActivePadMetrics(
     val validWindows: Int,
     val totalWindows: Int,
     val clippedOnFraction: Double,
+    val radianceRatio: Double? = null,
+    val recoveryRadianceRatio: Double? = null,
+    val gainRatioOnOff: Double? = null,
+    val exposureLocked: Boolean? = null,
 )
 
 data class ActivePadResult(
@@ -103,12 +128,14 @@ object ActivePadSampler {
         cols: Int = 6,
         clipThreshold: Int = 245,
         clipFracLimit: Double = 0.20,
+        exposureTimeNs: Long? = null,
+        iso: Int? = null,
     ): LumaGridFrame {
         val totalWin = rows * cols
         val means = DoubleArray(totalWin)
         val clipped = BooleanArray(totalWin)
         if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) {
-            return LumaGridFrame(timestampMs, rows, cols, means, clipped)
+            return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso)
         }
         val limit = yPlane.limit()
         val xStart = (width * 0.15).toInt().coerceIn(0, width - 1)
@@ -151,7 +178,7 @@ object ActivePadSampler {
                 }
             }
         }
-        return LumaGridFrame(timestampMs, rows, cols, means, clipped)
+        return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso)
     }
 }
 
@@ -166,7 +193,9 @@ class ActivePadStateMachine(
     private var torchOnAtMs: Long = 0L
     private var torchOffAtMs: Long = 0L
     private var torchActive: Boolean = false
-    private var aeLocked: Boolean = false
+    private var exposureOverridden: Boolean = false
+    private var manualExpNs: Long? = null
+    private var manualIso: Int? = null
 
     private var off1: LumaGridFrame? = null
     private var off2: LumaGridFrame? = null
@@ -188,7 +217,7 @@ class ActivePadStateMachine(
         }
         try {
             hardware.setAeLock(true)
-            aeLocked = true
+            exposureOverridden = true
             state = ActivePadState.BASELINE
             return null
         } catch (e: Throwable) {
@@ -232,11 +261,27 @@ class ActivePadStateMachine(
                 ActivePadState.BASELINE -> {
                     if (off1 == null) {
                         off1 = frame
+                        // Lock manual exposure to OFF1's actual Camera2 (exp, iso) if supported
+                        val exp = frame.exposureTimeNs
+                        val sens = frame.iso
+                        if (exp != null && exp > 0L && sens != null && sens > 0) {
+                            if (hardware.lockManualExposure(exp, sens)) {
+                                manualExpNs = exp
+                                manualIso = sens
+                                exposureOverridden = true
+                            }
+                        }
                         null
                     } else {
                         off2 = frame
                         hardware.setTorch(true)
                         torchActive = true
+                        // Re-assert manual exposure after enableTorch in case OEM reset 3A
+                        val mExp = manualExpNs
+                        val mIso = manualIso
+                        if (mExp != null && mIso != null) {
+                            hardware.lockManualExposure(mExp, mIso)
+                        }
                         torchOnAtMs = frame.timestampMs
                         state = ActivePadState.TORCH_SETTLE
                         null
@@ -253,6 +298,11 @@ class ActivePadStateMachine(
                     on2 = frame
                     hardware.setTorch(false)
                     torchActive = false
+                    val mExp = manualExpNs
+                    val mIso = manualIso
+                    if (mExp != null && mIso != null) {
+                        hardware.lockManualExposure(mExp, mIso)
+                    }
                     torchOffAtMs = frame.timestampMs
                     state = ActivePadState.RECOVERY
                     null
@@ -293,10 +343,19 @@ class ActivePadStateMachine(
             return ActivePadResult(ActivePadStatus.INCONCLUSIVE_SATURATED, null, "Пустая сетка окон")
         }
 
+        val gOff1 = fOff1.exposureGain
+        val gOff2 = fOff2.exposureGain
+        val gOn1 = fOn1.exposureGain
+        val gOn2 = fOn2.exposureGain
+        val gOff3 = fOff3.exposureGain
+        val hasGainMeta = gOff1 != null && gOff2 != null && gOn1 != null && gOn2 != null && gOff3 != null
+
         val offDiffs = ArrayList<Double>(n)
         val onDiffs = ArrayList<Double>(n)
         val deltas = ArrayList<Double>(n)
         val recDiffs = ArrayList<Double>(n)
+        val radRatios = ArrayList<Double>(n)
+        val recRadRatios = ArrayList<Double>(n)
         var clippedOnCount = 0
 
         for (i in 0 until n) {
@@ -309,12 +368,33 @@ class ActivePadStateMachine(
                 clippedOnCount++
                 continue
             }
-            offDiffs += abs(fOff2.windowMean[i] - fOff1.windowMean[i])
-            onDiffs += abs(fOn2.windowMean[i] - fOn1.windowMean[i])
-            val baseMean = 0.5 * (fOff1.windowMean[i] + fOff2.windowMean[i])
-            val onMean = 0.5 * (fOn1.windowMean[i] + fOn2.windowMean[i])
+            val o1 = fOff1.windowMean[i]
+            val o2 = fOff2.windowMean[i]
+            val n1 = fOn1.windowMean[i]
+            val n2 = fOn2.windowMean[i]
+            val o3 = fOff3.windowMean[i]
+
+            if (hasGainMeta) {
+                // Normalize to OFF1 exposure gain so OEM AE shifts during torch do not corrupt stability
+                val o2Norm = o2 * (gOff1!! / gOff2!!)
+                val n2Norm = n2 * (gOn1!! / gOn2!!)
+                offDiffs += abs(o2Norm - o1)
+                onDiffs += abs(n2Norm - n1)
+                val radOff = 0.5 * (o1 / gOff1 + o2 / gOff2)
+                val radOn = 0.5 * (n1 / gOn1 + n2 / gOn2)
+                val radOff3 = o3 / gOff3!!
+                if (radOff > 1e-6) {
+                    radRatios += (radOn / radOff)
+                    recRadRatios += (radOff3 / (o1 / gOff1).coerceAtLeast(1e-6))
+                }
+            } else {
+                offDiffs += abs(o2 - o1)
+                onDiffs += abs(n2 - n1)
+            }
+            val baseMean = 0.5 * (o1 + o2)
+            val onMean = 0.5 * (n1 + n2)
             deltas += (onMean - baseMean)
-            recDiffs += abs(fOff3.windowMean[i] - fOff1.windowMean[i])
+            recDiffs += abs(o3 - o1)
         }
 
         val validCount = deltas.size
@@ -324,6 +404,15 @@ class ActivePadStateMachine(
         val recErr = median(recDiffs)
         val deltaLuma = median(deltas)
         val snr = deltaLuma / max(1.0, offMad)
+
+        val radRatio = if (hasGainMeta && radRatios.isNotEmpty()) median(radRatios) else null
+        val recRadRatio = if (hasGainMeta && recRadRatios.isNotEmpty()) median(recRadRatios) else null
+        val gainRatio = if (hasGainMeta) {
+            (0.5 * (gOn1!! + gOn2!!)) / (0.5 * (gOff1!! + gOff2!!))
+        } else {
+            null
+        }
+        val expLocked = gainRatio?.let { it in 0.90..1.10 }
 
         val metrics = ActivePadMetrics(
             durationMs = max(0L, endMs - startMs),
@@ -335,7 +424,17 @@ class ActivePadStateMachine(
             validWindows = validCount,
             totalWindows = n,
             clippedOnFraction = clippedFrac,
+            radianceRatio = radRatio,
+            recoveryRadianceRatio = recRadRatio,
+            gainRatioOnOff = gainRatio,
+            exposureLocked = expLocked,
         )
+
+        val recoveryFailed = if (recRadRatio != null) {
+            abs(recRadRatio - 1.0) > config.maxRecoveryRadianceDev
+        } else {
+            recErr > config.maxRecoveryError
+        }
 
         return when {
             validCount < config.minValidWindows -> ActivePadResult(
@@ -348,10 +447,14 @@ class ActivePadStateMachine(
                 metrics = metrics,
                 reason = "Сильное движение во время серии (offMad=${"%.1f".format(offMad)}, onMad=${"%.1f".format(onMad)})",
             )
-            recErr > config.maxRecoveryError -> ActivePadResult(
+            recoveryFailed -> ActivePadResult(
                 status = ActivePadStatus.INCONCLUSIVE_RECOVERY,
                 metrics = metrics,
-                reason = "Экспозиция не вернулась к базовому уровню (recErr=${"%.1f".format(recErr)})",
+                reason = if (recRadRatio != null) {
+                    "Освещённость не вернулась после вспышки (recRad=${"%.2f".format(recRadRatio)}x)"
+                } else {
+                    "Экспозиция не вернулась к базовому уровню (recErr=${"%.1f".format(recErr)})"
+                },
             )
             else -> ActivePadResult(
                 status = ActivePadStatus.OBSERVED,
@@ -366,10 +469,12 @@ class ActivePadStateMachine(
             runCatching { hardware.setTorch(false) }
             torchActive = false
         }
-        if (aeLocked) {
-            runCatching { hardware.setAeLock(false) }
-            aeLocked = false
+        if (exposureOverridden) {
+            runCatching { hardware.clearExposureOverride() }
+            exposureOverridden = false
         }
+        manualExpNs = null
+        manualIso = null
     }
 
     private fun resetBuffers() {
@@ -378,6 +483,8 @@ class ActivePadStateMachine(
         on1 = null
         on2 = null
         off3 = null
+        manualExpNs = null
+        manualIso = null
     }
 
     private fun median(values: List<Double>): Double {
@@ -391,15 +498,21 @@ class ActivePadStateMachine(
 fun formatActivePadSummary(result: ActivePadResult): String {
     val m = result.metrics ?: return "PAD: ${result.status.name} · ${result.reason}"
     val sign = if (m.torchDeltaLuma >= 0.0) "+" else ""
+    val radPart = m.radianceRatio?.let { String.format(java.util.Locale.US, " · rad=%.2fx", it) } ?: ""
+    val gainPart = m.gainRatioOnOff?.let { String.format(java.util.Locale.US, " · gain=%.2fx", it) } ?: ""
+    val recPart = m.recoveryRadianceRatio?.let {
+        String.format(java.util.Locale.US, " · rec=%.2fx", it)
+    } ?: String.format(java.util.Locale.US, " · rec=%.1f", m.recoveryError)
     return String.format(
         java.util.Locale.US,
-        "PAD=%s · ΔL=%s%.1f · SNR=%.1f · off=%.1f · rec=%.1f · wins=%d/%d · %dms",
+        "PAD=%s%s · ΔL=%s%.1f%s · off=%.1f%s · wins=%d/%d · %dms",
         result.status.name,
+        radPart,
         sign,
         m.torchDeltaLuma,
-        m.torchSnr,
+        gainPart,
         m.offOffMad,
-        m.recoveryError,
+        recPart,
         m.validWindows,
         m.totalWindows,
         m.durationMs,

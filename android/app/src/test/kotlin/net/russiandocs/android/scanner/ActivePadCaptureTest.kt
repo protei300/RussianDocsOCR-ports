@@ -185,4 +185,53 @@ class ActivePadCaptureTest {
         assertFalse(grid.windowClipped[15]) // bottom-right inner window is clean 100
         assertEquals(100.0, grid.windowMean[15], 1e-3)
     }
+
+    @Test
+    fun exposureNormalizedRadianceRecoversPaperResponseEvenWhenOemResetsAeLock() {
+        // Reproduces real OnePlus CPH2573 finding:
+        // On reflective paper, OEM AE slashed exposure 3.8x during torch ON so raw deltaLuma was -4.8
+        // and raw OFF3 dropped by 87.7, yet true physical scene radiance rose ~3.6x and recovered to 1.00x!
+        fun frameWithExp(ts: Long, luma: Double, expMs: Long, iso: Int): LumaGridFrame {
+            val n = 36
+            return LumaGridFrame(
+                timestampMs = ts,
+                rows = 6,
+                cols = 6,
+                windowMean = DoubleArray(n) { luma },
+                windowClipped = BooleanArray(n) { false },
+                exposureTimeNs = expMs * 1_000_000L,
+                iso = iso,
+            )
+        }
+
+        val hwPaper = FakeHardware()
+        val smPaper = ActivePadStateMachine(hwPaper)
+        smPaper.start(0L)
+        smPaper.onFrame(frameWithExp(50L, 120.0, expMs = 30L, iso = 400))  // gain=12000, rad=0.010
+        smPaper.onFrame(frameWithExp(100L, 120.2, expMs = 30L, iso = 400))
+        // OEM slashed exposure to 10ms, ISO 300 (gain=3000 -> 4x lower gain) while luma stayed 115
+        smPaper.onFrame(frameWithExp(300L, 115.2, expMs = 10L, iso = 300)) // rad=0.0384 -> 3.84x!
+        smPaper.onFrame(frameWithExp(360L, 115.2, expMs = 10L, iso = 300))
+        // OFF3 right after torch off still has lowered exposure (gain=3000) -> raw luma drops to 30,
+        // but normalized radiance 30 / 3000 = 0.010 matches OFF1 exactly (recovery=1.00x)!
+        val resPaper = smPaper.onFrame(frameWithExp(540L, 30.0, expMs = 10L, iso = 300))!!
+        assertEquals(ActivePadStatus.OBSERVED, resPaper.status)
+        val mp = resPaper.metrics!!
+        assertTrue("Expected radianceRatio >= 3.5x on paper, got ${mp.radianceRatio}", (mp.radianceRatio ?: 0.0) >= 3.5)
+        assertEquals(1.0, mp.recoveryRadianceRatio ?: 0.0, 0.05)
+        assertTrue(formatActivePadSummary(resPaper).contains("rad=3.8"))
+
+        // Contrast with self-emissive screen where AE barely changes (gain 12000 -> 10800 -> 10800)
+        val hwScreen = FakeHardware()
+        val smScreen = ActivePadStateMachine(hwScreen)
+        smScreen.start(0L)
+        smScreen.onFrame(frameWithExp(50L, 140.0, expMs = 30L, iso = 400))
+        smScreen.onFrame(frameWithExp(100L, 140.5, expMs = 30L, iso = 400))
+        smScreen.onFrame(frameWithExp(300L, 140.2, expMs = 27L, iso = 400)) // gain 0.9x, rad 1.11x
+        smScreen.onFrame(frameWithExp(360L, 140.2, expMs = 27L, iso = 400))
+        val resScreen = smScreen.onFrame(frameWithExp(540L, 126.0, expMs = 27L, iso = 400))!!
+        assertEquals(ActivePadStatus.OBSERVED, resScreen.status)
+        val ms = resScreen.metrics!!
+        assertTrue("Expected low radianceRatio <= 1.25x on screen, got ${ms.radianceRatio}", (ms.radianceRatio ?: 9.0) <= 1.25)
+    }
 }

@@ -3,10 +3,14 @@ package net.russiandocs.android.scanner
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.os.SystemClock
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -178,8 +182,68 @@ private class CameraXActivePadHardware(
             }
         }
     }
+
+    override fun lockManualExposure(exposureTimeNs: Long, iso: Int): Boolean {
+        return runCatching {
+            val c2 = Camera2CameraControl.from(camera.cameraControl)
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                .build()
+            c2.setCaptureRequestOptions(opts)
+            true
+        }.getOrDefault(false)
+    }
+
+    override fun clearExposureOverride() {
+        runCatching {
+            Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
+        }
+    }
 }
 
+private data class Camera2FrameMeta(
+    val sensorTimestampNs: Long,
+    val exposureTimeNs: Long?,
+    val iso: Int?,
+)
+
+private class Camera2ExposureRing {
+    private val lock = Any()
+    private val ring = Array<Camera2FrameMeta?>(12) { null }
+    private var cursor = 0
+    @Volatile
+    private var latest: Camera2FrameMeta? = null
+
+    fun record(sensorTsNs: Long, expNs: Long?, iso: Int?) {
+        val m = Camera2FrameMeta(sensorTsNs, expNs, iso)
+        latest = m
+        synchronized(lock) {
+            ring[cursor] = m
+            cursor = (cursor + 1) % ring.size
+        }
+    }
+
+    fun lookup(proxyTimestampNs: Long): Camera2FrameMeta? {
+        synchronized(lock) {
+            var best: Camera2FrameMeta? = null
+            var bestDelta = Long.MAX_VALUE
+            for (item in ring) {
+                if (item == null) continue
+                val d = abs(item.sensorTimestampNs - proxyTimestampNs)
+                if (d < bestDelta) {
+                    bestDelta = d
+                    best = item
+                }
+            }
+            if (best != null && bestDelta <= 100_000_000L) return best
+        }
+        return latest
+    }
+}
+
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 fun DocumentCameraCard(
     hasCameraPermission: Boolean,
@@ -213,6 +277,7 @@ fun DocumentCameraCard(
     val executor = remember { Executors.newSingleThreadExecutor() }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
     val lastAnalysisNs = remember { AtomicLong(0L) }
+    val exposureRing = remember { Camera2ExposureRing() }
     DisposableEffect(Unit) {
         onDispose {
             activePadRef.getAndSet(null)?.cancel()
@@ -255,9 +320,24 @@ fun DocumentCameraCard(
                             } else {
                                 CameraSelector.DEFAULT_FRONT_CAMERA
                             }
-                            val imageAnalysis = ImageAnalysis.Builder()
+                            val analysisBuilder = ImageAnalysis.Builder()
                                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                            Camera2Interop.Extender(analysisBuilder).setSessionCaptureCallback(
+                                object : CameraCaptureSession.CaptureCallback() {
+                                    override fun onCaptureCompleted(
+                                        session: CameraCaptureSession,
+                                        request: CaptureRequest,
+                                        result: TotalCaptureResult,
+                                    ) {
+                                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                                        val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                                        val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
+                                        exposureRing.record(ts, exp, iso)
+                                    }
+                                },
+                            )
+                            val imageAnalysis = analysisBuilder
                                 .build()
                                 .also { analysis ->
                                     analysis.setAnalyzer(analysisExecutor) { proxy ->
@@ -265,6 +345,7 @@ fun DocumentCameraCard(
                                             val yPlane = proxy.planes.firstOrNull()
                                             val padSm = activePadRef.get()
                                             if (padSm != null && yPlane != null) {
+                                                val meta = exposureRing.lookup(proxy.imageInfo.timestamp)
                                                 val grid = ActivePadSampler.sampleLumaGrid(
                                                     yPlane = yPlane.buffer.duplicate(),
                                                     width = proxy.width,
@@ -272,6 +353,8 @@ fun DocumentCameraCard(
                                                     rowStride = yPlane.rowStride,
                                                     pixelStride = yPlane.pixelStride,
                                                     timestampMs = SystemClock.elapsedRealtime(),
+                                                    exposureTimeNs = meta?.exposureTimeNs,
+                                                    iso = meta?.iso,
                                                 )
                                                 val padResult = padSm.onFrame(grid)
                                                 if (padResult != null) {
