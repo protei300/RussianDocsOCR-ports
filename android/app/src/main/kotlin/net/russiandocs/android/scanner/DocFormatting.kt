@@ -222,7 +222,7 @@ object DocFormatting {
         else -> docTitle(docType)
     }
 
-    fun fieldLabel(key: String, docType: String): String {
+    fun fieldLabel(key: String, docType: String = ""): String {
         if (key == "Licence_number") {
             return when {
                 docType.startsWith("SNILS") -> "Номер СНИЛС"
@@ -254,11 +254,20 @@ object DocFormatting {
         val chips = ArrayList<QualityChipData>()
         for (gate in listOfNotNull(qualityGate, secondaryGate)) {
             if (gate.status == "pass") continue
+            val glaredFields = (gate.metrics["glared_fields"] as? List<*>)
+                ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
+                ?: emptyList()
             for (reason in gate.reasons) {
                 if (reason.severity != "warn" && reason.severity != "reject") continue
                 val label = when (reason.code) {
                     "blur" -> "Размытие"
-                    "glare" -> "Блик"
+                    "glare" -> if (glaredFields.isNotEmpty()) {
+                        val names = glaredFields.take(2).map { fieldLabel(it) }
+                        val suffix = if (glaredFields.size > 2) " +${glaredFields.size - 2}" else ""
+                        "Блик: ${names.joinToString(", ")}$suffix"
+                    } else {
+                        "Блик"
+                    }
                     "doc_too_small" -> "Малый размер"
                     "too_dark" -> "Темно"
                     "too_bright" -> "Засвет"
@@ -272,6 +281,26 @@ object DocFormatting {
             }
         }
         return chips
+    }
+
+    /** Compact QualityNet v2 / QualityGate readout for Admin mode diagnostics. */
+    fun formatQualityDiagnostics(gate: QualityGateResult?): String? {
+        if (gate == null) return null
+        val m = gate.metrics
+        val blur = (m["qn_blur_risk"] as? Number)?.toDouble()
+        val glare = (m["qn_glare_risk"] as? Number)?.toDouble()
+        val gMax = (m["qn_glare_max"] as? Number)?.toDouble()
+        val fGlare = (m["field_glare_max"] as? Number)?.toDouble()
+        val fClip = (m["field_clip248_max"] as? Number)?.toDouble()
+        val parts = ArrayList<String>()
+        parts += "QualityGate=${gate.status}"
+        if (blur != null) parts += String.format(java.util.Locale.US, "blur=%.2f", blur)
+        if (glare != null && gMax != null) {
+            parts += String.format(java.util.Locale.US, "glare=%.2f(max %.2f)", glare, gMax)
+        }
+        if (fGlare != null) parts += String.format(java.util.Locale.US, "fGlare=%.2f", fGlare)
+        if (fClip != null) parts += String.format(java.util.Locale.US, "fClip=%.2f", fClip)
+        return parts.joinToString(" · ")
     }
 
     /** Legacy map overload retained for backward compatibility; never surfaces uncalibrated models-v4 flags. */

@@ -895,6 +895,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	if err != nil {
 		return fail(err)
 	}
+	var qnGlareMap []float32
 	if qgMode != QualityGateModeOff {
 		var qnRes *modules.QualityNetResult
 		if r.qualityNet != nil {
@@ -902,6 +903,7 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 			if qerr != nil {
 				return fail(qerr)
 			}
+			qnGlareMap = res.GlareMap
 			qnRes = &res
 		}
 		var docBox *[4]float64
@@ -974,6 +976,9 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 		defer zeroFields(fields)
 	}
 	out.Boxes = boxesOf(fields)
+	if qgMode != QualityGateModeOff && out.QualityGate != nil && len(out.Boxes) > 0 {
+		ApplyFieldGlareCheck(out.QualityGate, deskewed, out.Boxes, qnGlareMap, DefaultQualityGateThresholds())
+	}
 
 	if err := sink.Emit("fields.bbox", BoxesPayload(out.Boxes)); err != nil {
 		return fail(err)

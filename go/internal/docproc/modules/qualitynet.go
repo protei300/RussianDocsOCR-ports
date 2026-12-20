@@ -23,14 +23,15 @@ const (
 // QualityNetResult holds the calibrated scalar outputs of QualityNet v2.
 // Mirrors pipeline_modules/quality_net/quality_net.py::summarize_quality_net_outputs.
 type QualityNetResult struct {
-	Valid     bool    `json:"valid"`
-	BlurRisk  float64 `json:"blur_risk"`
-	GlareRisk float64 `json:"glare_risk"`
-	BlurP50   float64 `json:"blur_p50"`
-	BlurP90   float64 `json:"blur_p90"`
-	GlareMax  float64 `json:"glare_max"`
-	GlareP95  float64 `json:"glare_p95"`
-	InfoCells int     `json:"info_cells"`
+	Valid     bool      `json:"valid"`
+	BlurRisk  float64   `json:"blur_risk"`
+	GlareRisk float64   `json:"glare_risk"`
+	BlurP50   float64   `json:"blur_p50"`
+	BlurP90   float64   `json:"blur_p90"`
+	GlareMax  float64   `json:"glare_max"`
+	GlareP95  float64   `json:"glare_p95"`
+	InfoCells int       `json:"info_cells"`
+	GlareMap  []float32 `json:"-"`
 }
 
 // QualityNet wraps the compact aspect-preserving multi-head QualityNet v2 ONNX model
@@ -313,6 +314,9 @@ func SummarizeQualityNetOutputs(spatialMap, globalRisk []float32,
 	sort.Float64s(bVals)
 	sort.Float64s(gVals)
 
+	glareMapCopy := make([]float32, plane)
+	copy(glareMapCopy, gmap)
+
 	return QualityNetResult{
 		Valid:     true,
 		BlurRisk:  tensor.RoundHalfEven(float64(globalRisk[0]), 4),
@@ -322,6 +326,7 @@ func SummarizeQualityNetOutputs(spatialMap, globalRisk []float32,
 		GlareMax:  tensor.RoundHalfEven(gVals[len(gVals)-1], 4),
 		GlareP95:  tensor.RoundHalfEven(percentileLinearSorted(gVals, 95.0), 4),
 		InfoCells: len(bVals),
+		GlareMap:  glareMapCopy,
 	}
 }
 

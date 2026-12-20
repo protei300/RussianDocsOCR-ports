@@ -820,9 +820,11 @@ public sealed class Recognizer : IDisposable
 
             // ---- Layer B quality gate (before TextFields / OCR) -----------------------------
             string qgMode = QualityGate.NormalizeMode(options.QualityGateMode);
+            float[]? qnGlareMap = null;
             if (qgMode != "off")
             {
                 QualityNetResult? qn = _qualityNet?.Predict(deskewed);
+                qnGlareMap = qn?.GlareMap;
                 QualityGateResult gate = QualityGate.Evaluate(
                     docImg: deskewed,
                     frameShape: (source.Height, source.Width),
@@ -865,6 +867,14 @@ public sealed class Recognizer : IDisposable
                 f.Box.X1, f.Box.Y1, f.Box.X2, f.Box.Y2, f.Box.Conf, f.Box.Cls, f.Box.Label))];
             try
             {
+                if (qgMode != "off" && results.QualityGate is not null && fields.Count > 0)
+                {
+                    results.QualityGate = QualityGate.ApplyFieldGlareCheck(
+                        results.QualityGate,
+                        deskewed,
+                        [.. fields.Select(f => f.Box)],
+                        qnGlareMap);
+                }
                 options.Sink.Emit("fields.bbox", BoxesPayload(fields.Select(f => f.Box)));
                 if (options.UpTo == "fields.bbox")
                 {

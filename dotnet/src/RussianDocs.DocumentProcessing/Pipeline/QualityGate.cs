@@ -2,6 +2,7 @@ using OpenCvSharp;
 using RussianDocs.DocumentProcessing.Imaging;
 using RussianDocs.DocumentProcessing.Maps;
 using RussianDocs.DocumentProcessing.Modules;
+using RussianDocs.DocumentProcessing.Postprocess;
 using RussianDocs.DocumentProcessing.Tensors;
 using Point = RussianDocs.DocumentProcessing.Imaging.Point;
 
@@ -25,6 +26,10 @@ public sealed record QualityGateThresholds
     public double QnBlurP90Warn { get; init; } = 0.32;
     public double QnGlareWarn { get; init; } = 0.72;
     public double QnGlareMaxWarn { get; init; } = 0.82;
+    // Localized field-aware glare thresholds (calibrated on samples/ + Passports_Damir)
+    public double QnFieldGlareWarn { get; init; } = 0.48;
+    public double FieldClip248Warn { get; init; } = 0.25;
+    public double FieldClipWhitePaperMedianGuard { get; init; } = 215.0;
 
     public double ReblurMedianReject { get; init; } = 0.28;
     public double ReblurMedianWarn { get; init; } = 0.37;
@@ -108,6 +113,9 @@ public sealed record QualityGateMetrics
     public double? PerspMaxAngleDev { get; init; }
     public double? PerspOppEdgeRatio { get; init; }
     public int? QuadClippedEdges { get; init; }
+    public double? FieldGlareMax { get; init; }
+    public double? FieldClip248Max { get; init; }
+    public IReadOnlyList<string>? GlaredFields { get; init; }
 
     public Dictionary<string, object?> ToDictionary() => new(StringComparer.Ordinal)
     {
@@ -138,6 +146,9 @@ public sealed record QualityGateMetrics
         ["persp_max_angle_dev"] = PerspMaxAngleDev,
         ["persp_opp_edge_ratio"] = PerspOppEdgeRatio,
         ["quad_clipped_edges"] = QuadClippedEdges,
+        ["field_glare_max"] = FieldGlareMax,
+        ["field_clip248_max"] = FieldClip248Max,
+        ["glared_fields"] = GlaredFields,
     };
 }
 
@@ -198,6 +209,11 @@ public static class QualityGate
 {
     public const string DefaultMode = "warn";
     public static readonly string[] ValidModes = ["off", "warn", "reject"];
+
+    private static readonly HashSet<string> NonTextFieldLabels = new(StringComparer.Ordinal)
+    {
+        "Face", "Signature", "Stamp", "CoatOfArms",
+    };
 
     private static readonly float[] Binomial5 = [1f / 16f, 4f / 16f, 6f / 16f, 4f / 16f, 1f / 16f];
 
@@ -738,6 +754,180 @@ public static class QualityGate
             Stopped: normMode == "reject" && status == "reject",
             Reasons: reasons,
             Metrics: metrics);
+    }
+
+    /// <summary>
+    /// Projects localized glare signals onto detected text-field bounding boxes.
+    /// Runs after <see cref="TextFieldsDetector"/> without extra model calls:
+    /// projects the already-computed 32x32 QualityNet glare map onto each text box
+    /// (<c>&gt;= 0.48</c> catches soft glare haze over a single field), and measures
+    /// full-resolution saturated pixel fraction (<c>gray &gt;= 248</c>) inside each text box
+    /// when <c>photo_median &lt; 215</c>.
+    /// Port of <c>apply_field_glare_check</c> in <c>document_processing/pipeline/quality_gate.py</c>.
+    /// </summary>
+    public static QualityGateResult? ApplyFieldGlareCheck(
+        QualityGateResult? gateResult,
+        Image? docImg,
+        IReadOnlyList<Box>? boxes,
+        float[]? glareMap = null,
+        QualityGateThresholds? thresholds = null)
+    {
+        if (gateResult is null || docImg is null || docImg.IsEmpty || boxes is null || boxes.Count == 0)
+        {
+            return gateResult;
+        }
+
+        int h = docImg.Height;
+        int w = docImg.Width;
+        if (h <= 0 || w <= 0)
+        {
+            return gateResult;
+        }
+
+        QualityGateThresholds thr = thresholds ?? QualityGateThresholds.Default;
+        double? pMed = gateResult.Metrics.PhotoMedian;
+        bool allowClip = pMed is double pm && pm < thr.FieldClipWhitePaperMedianGuard;
+
+        using Mat? gray = allowClip ? ToGrayU8(docImg.Mat) : null;
+        bool hasGmap = glareMap is { Length: QualityNet.GridSize * QualityNet.GridSize };
+
+        double scale = Math.Min(1.0, 512.0 / Math.Max(h, w));
+        double maxFieldQn = 0.0;
+        double maxFieldClip = 0.0;
+        var glaredFields = new List<string>();
+        var seenFields = new HashSet<string>(StringComparer.Ordinal);
+        byte[]? rowBuf = null;
+
+        foreach (Box box in boxes)
+        {
+            string label = box.Label;
+            if (string.IsNullOrEmpty(label) || NonTextFieldLabels.Contains(label))
+            {
+                continue;
+            }
+            if (box.X2 <= box.X1 || box.Y2 <= box.Y1)
+            {
+                continue;
+            }
+
+            double qnVal = 0.0;
+            if (hasGmap)
+            {
+                int gx1 = Math.Clamp((int)Math.Floor(box.X1 * scale / 16.0), 0, 31);
+                int gy1 = Math.Clamp((int)Math.Floor(box.Y1 * scale / 16.0), 0, 31);
+                int gx2 = Math.Clamp((int)Math.Floor(Math.Max(box.X1, box.X2 - 1e-3) * scale / 16.0), gx1, 31);
+                int gy2 = Math.Clamp((int)Math.Floor(Math.Max(box.Y1, box.Y2 - 1e-3) * scale / 16.0), gy1, 31);
+                float cellMax = float.NegativeInfinity;
+                for (int gy = gy1; gy <= gy2; gy++)
+                {
+                    int rowOff = gy * QualityNet.GridSize;
+                    for (int gx = gx1; gx <= gx2; gx++)
+                    {
+                        float v = glareMap![rowOff + gx];
+                        if (v > cellMax)
+                        {
+                            cellMax = v;
+                        }
+                    }
+                }
+                qnVal = cellMax;
+                if (qnVal > maxFieldQn)
+                {
+                    maxFieldQn = qnVal;
+                }
+            }
+
+            double clipVal = 0.0;
+            if (gray is not null)
+            {
+                int ix1 = Math.Clamp(PyNum.RoundHalfEvenToInt(box.X1), 0, w - 1);
+                int iy1 = Math.Clamp(PyNum.RoundHalfEvenToInt(box.Y1), 0, h - 1);
+                int ix2 = Math.Clamp(PyNum.RoundHalfEvenToInt(box.X2), ix1 + 1, w);
+                int iy2 = Math.Clamp(PyNum.RoundHalfEvenToInt(box.Y2), iy1 + 1, h);
+                int pw = ix2 - ix1;
+                int ph = iy2 - iy1;
+                int patchSize = pw * ph;
+                if (patchSize > 0)
+                {
+                    if (rowBuf is null || rowBuf.Length < pw)
+                    {
+                        rowBuf = new byte[pw];
+                    }
+                    long satCount = 0;
+                    for (int y = iy1; y < iy2; y++)
+                    {
+                        System.Runtime.InteropServices.Marshal.Copy(IntPtr.Add(gray.Ptr(y), ix1), rowBuf, 0, pw);
+                        for (int x = 0; x < pw; x++)
+                        {
+                            if (rowBuf[x] >= 248)
+                            {
+                                satCount++;
+                            }
+                        }
+                    }
+                    clipVal = (double)satCount / patchSize;
+                    if (clipVal > maxFieldClip)
+                    {
+                        maxFieldClip = clipVal;
+                    }
+                }
+            }
+
+            if (qnVal >= thr.QnFieldGlareWarn || clipVal >= thr.FieldClip248Warn)
+            {
+                if (seenFields.Add(label))
+                {
+                    glaredFields.Add(label);
+                }
+            }
+        }
+
+        QualityGateMetrics newMetrics = gateResult.Metrics with
+        {
+            FieldGlareMax = hasGmap ? Ops.RoundHalfEven(maxFieldQn, 4) : null,
+            FieldClip248Max = gray is not null ? Ops.RoundHalfEven(maxFieldClip, 4) : null,
+            GlaredFields = glaredFields,
+        };
+
+        IReadOnlyList<QualityGateReason> newReasons = gateResult.Reasons;
+        string newStatus = gateResult.Status;
+        if (glaredFields.Count > 0)
+        {
+            bool hasGlare = false;
+            foreach (QualityGateReason r in gateResult.Reasons)
+            {
+                if (r.Code == "glare")
+                {
+                    hasGlare = true;
+                    break;
+                }
+            }
+            if (!hasGlare)
+            {
+                var updated = new List<QualityGateReason>(gateResult.Reasons.Count + 1);
+                updated.AddRange(gateResult.Reasons);
+                if (maxFieldClip >= thr.FieldClip248Warn && maxFieldQn < thr.QnFieldGlareWarn)
+                {
+                    updated.Add(MakeReason("glare", "warn", maxFieldClip, thr.FieldClip248Warn));
+                }
+                else
+                {
+                    updated.Add(MakeReason("glare", "warn", maxFieldQn, thr.QnFieldGlareWarn));
+                }
+                newReasons = updated;
+            }
+            if (newStatus == "pass")
+            {
+                newStatus = "warn";
+            }
+        }
+
+        return gateResult with
+        {
+            Status = newStatus,
+            Reasons = newReasons,
+            Metrics = newMetrics,
+        };
     }
 
     private static QualityGateReason MakeReason(string code, string severity, double value, double threshold) =>

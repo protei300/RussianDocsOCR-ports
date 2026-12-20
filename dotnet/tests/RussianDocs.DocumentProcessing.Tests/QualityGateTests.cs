@@ -1,9 +1,11 @@
+using System.Text.Json;
 using OpenCvSharp;
 using RussianDocs.DocumentProcessing.Imaging;
 using RussianDocs.DocumentProcessing.Inference;
 using RussianDocs.DocumentProcessing.Maps;
 using RussianDocs.DocumentProcessing.Modules;
 using RussianDocs.DocumentProcessing.Pipeline;
+using RussianDocs.DocumentProcessing.Postprocess;
 using RussianDocs.DocumentProcessing.Tensors;
 using Point = RussianDocs.DocumentProcessing.Imaging.Point;
 
@@ -147,6 +149,12 @@ public class QualityGateTests
         Assert.That(res.BlurP90, Is.EqualTo(0.46)); // linear interp: 0.4 + 0.6*(0.5-0.4)
         Assert.That(res.GlareMax, Is.EqualTo(0.8));
         Assert.That(res.GlareP95, Is.EqualTo(0.76)); // 0.6 + 0.8*(0.8-0.6)
+        Assert.That(res.GlareMap, Is.Not.Null);
+        Assert.That(res.GlareMap!.Length, Is.EqualTo(QualityNet.GridSize * QualityNet.GridSize));
+        Assert.That(res.GlareMap[4], Is.EqualTo(0.8f).Within(1e-6f));
+        string json = JsonSerializer.Serialize(res);
+        Assert.That(json, Does.Not.Contain("GlareMap"));
+        Assert.That(json, Does.Not.Contain("glare_map"));
 
         // With only 3 informative cells (< 4), fall back to all 10 valid cells.
         spatial[3] = 0.05f;
@@ -348,6 +356,122 @@ public class QualityGateTests
         Assert.That(payload.ContainsKey("metrics"), Is.True);
     }
 
+    // ---- Field-aware localized glare check --------------------------------------------------------
+
+    private static Box FieldBox(double x1, double y1, double x2, double y2, string label) =>
+        new() { X1 = x1, Y1 = y1, X2 = x2, Y2 = y2, Conf = 0.9, Cls = 0, Label = label };
+
+    [Test]
+    public void ApplyFieldGlareCheckDetectsLocalizedClipOnTextField()
+    {
+        using Image doc = MakeSharpDoc(800, 600, bg: 160, fg: 30);
+        // Small bright clipped spot (>= 248) covering >25% of Last_name_ru box.
+        Cv2.Rectangle(doc.Mat, new Rect(100, 100, 80, 40), new Scalar(255, 255, 255), thickness: -1);
+
+        QualityGateResult initial = QualityGate.Evaluate(doc, qualityNet: CleanQn());
+        Assert.That(initial.Status, Is.EqualTo("pass"));
+        Assert.That(initial.Metrics.PhotoMedian, Is.LessThan(215.0));
+
+        Box[] boxes = [FieldBox(100, 100, 200, 140, "Last_name_ru")];
+        QualityGateResult? updated = QualityGate.ApplyFieldGlareCheck(initial, doc, boxes);
+
+        Assert.That(updated, Is.Not.Null);
+        Assert.That(updated!.Status, Is.EqualTo("warn"));
+        Assert.That(updated.Metrics.GlaredFields, Is.EqualTo(new[] { "Last_name_ru" }));
+        Assert.That(updated.Metrics.FieldClip248Max, Is.EqualTo(0.8).Within(0.01));
+        Assert.That(updated.Metrics.FieldGlareMax, Is.Null);
+        QualityGateReason reason = updated.Reasons.Single(r => r.Code == "glare");
+        Assert.That(reason.Severity, Is.EqualTo("warn"));
+        Assert.That(reason.Threshold, Is.EqualTo(0.25));
+
+        Dictionary<string, object?> payloadMetrics = updated.ToPayload()["metrics"] as Dictionary<string, object?> ?? [];
+        Assert.That(payloadMetrics["glared_fields"], Is.EqualTo(new[] { "Last_name_ru" }));
+        Assert.That(payloadMetrics["field_clip248_max"], Is.EqualTo(0.8).Within(0.01));
+    }
+
+    [Test]
+    public void ApplyFieldGlareCheckSkipsNonTextFields()
+    {
+        using Image doc = MakeSharpDoc(800, 600, bg: 160, fg: 30);
+        // Harmless saturated spot strictly inside non-text fields.
+        Cv2.Rectangle(doc.Mat, new Rect(100, 100, 100, 100), new Scalar(255, 255, 255), thickness: -1);
+
+        QualityGateResult initial = QualityGate.Evaluate(doc, qualityNet: CleanQn());
+        Assert.That(initial.Status, Is.EqualTo("pass"));
+
+        Box[] boxes =
+        [
+            FieldBox(100, 100, 200, 200, "Face"),
+            FieldBox(100, 100, 200, 200, "Signature"),
+            FieldBox(100, 100, 200, 200, "Stamp"),
+            FieldBox(100, 100, 200, 200, "CoatOfArms"),
+        ];
+        var gmap = new float[32 * 32];
+        Array.Fill(gmap, 0.9f);
+
+        QualityGateResult? updated = QualityGate.ApplyFieldGlareCheck(initial, doc, boxes, gmap);
+
+        Assert.That(updated, Is.Not.Null);
+        Assert.That(updated!.Status, Is.EqualTo("pass"));
+        Assert.That(updated.Reasons, Is.Empty);
+        Assert.That(updated.Metrics.GlaredFields, Is.Empty);
+        Assert.That(updated.Metrics.FieldClip248Max, Is.EqualTo(0.0));
+        Assert.That(updated.Metrics.FieldGlareMax, Is.EqualTo(0.0));
+    }
+
+    [Test]
+    public void ApplyFieldGlareCheckProtectsWhitePaperScan()
+    {
+        using Image doc = MakeSharpDoc(800, 600, bg: 248, fg: 30);
+
+        QualityGateResult initial = QualityGate.Evaluate(doc, qualityNet: CleanQn());
+        Assert.That(initial.Metrics.PhotoMedian, Is.GreaterThanOrEqualTo(215.0));
+        Assert.That(initial.Status, Is.EqualTo("pass"));
+
+        Box[] boxes = [FieldBox(100, 100, 260, 160, "Last_name_ru")];
+        QualityGateResult? updated = QualityGate.ApplyFieldGlareCheck(initial, doc, boxes);
+
+        Assert.That(updated, Is.Not.Null);
+        Assert.That(updated!.Status, Is.EqualTo("pass"));
+        Assert.That(updated.Reasons.Any(r => r.Code == "glare"), Is.False);
+        Assert.That(updated.Metrics.FieldClip248Max, Is.Null);
+        Assert.That(updated.Metrics.GlaredFields, Is.Empty);
+    }
+
+    [Test]
+    public void ApplyFieldGlareCheckDetectsSoftGlareViaGlareMap()
+    {
+        // Image has max(h, w) = 1024 -> scale = 512 / 1024 = 0.5, so cell = 32 px in image space.
+        using Image doc = MakeSharpDoc(1024, 512, bg: 180, fg: 30);
+        QualityGateResult initial = QualityGate.Evaluate(doc, qualityNet: CleanQn());
+        Assert.That(initial.Status, Is.EqualTo("pass"));
+
+        var gmap = new float[32 * 32];
+        // Cell (gy=4, gx=6) corresponds to x in [192, 224), y in [128, 160).
+        gmap[4 * 32 + 6] = 0.55f;
+
+        Box[] boxes =
+        [
+            FieldBox(0, 0, 100, 60, "First_name_ru"),
+            FieldBox(192, 128, 224, 160, "Last_name_ru"),
+            FieldBox(192, 128, 224, 160, "Last_name_ru"), // duplicate label deduplicated
+        ];
+        QualityGateResult? updated = QualityGate.ApplyFieldGlareCheck(initial, doc, boxes, gmap);
+
+        Assert.That(updated, Is.Not.Null);
+        Assert.That(updated!.Status, Is.EqualTo("warn"));
+        Assert.That(updated.Metrics.FieldGlareMax, Is.EqualTo(0.55));
+        Assert.That(updated.Metrics.GlaredFields, Is.EqualTo(new[] { "Last_name_ru" }));
+        QualityGateReason reason = updated.Reasons.Single(r => r.Code == "glare");
+        Assert.That(reason.Severity, Is.EqualTo("warn"));
+        Assert.That(reason.Value, Is.EqualTo(0.55));
+        Assert.That(reason.Threshold, Is.EqualTo(0.48));
+
+        // Re-running with an existing glare reason does not duplicate it.
+        QualityGateResult? again = QualityGate.ApplyFieldGlareCheck(updated, doc, boxes, gmap);
+        Assert.That(again!.Reasons.Count(r => r.Code == "glare"), Is.EqualTo(1));
+    }
+
     // ---- Real ONNX smoke test ---------------------------------------------------------------------
 
     [Test]
@@ -374,6 +498,8 @@ public class QualityGateTests
         Assert.That(rSharp.InfoCells, Is.GreaterThan(0));
         Assert.That(rSharp.BlurRisk, Is.InRange(0.0, 1.0));
         Assert.That(rSharp.GlareRisk, Is.InRange(0.0, 1.0));
+        Assert.That(rSharp.GlareMap, Is.Not.Null);
+        Assert.That(rSharp.GlareMap!.Length, Is.EqualTo(QualityNet.GridSize * QualityNet.GridSize));
 
         Assert.That(rBlur.Valid, Is.True);
         Assert.That(rBlur.BlurRisk, Is.InRange(0.0, 1.0));

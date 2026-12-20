@@ -246,6 +246,129 @@ class QualityGateTest {
     }
 
     @Test
+    fun fieldAwareGlareCatchesLocalizedSurnameGlareWithNegativeControls() {
+        // 1. Positive control: localized white specular spot (255) covering Last_name_ru
+        val mat = Mat(600, 800, CvType.CV_8UC3, Scalar(155.0, 155.0, 155.0))
+        val spot = mat.submat(180, 230, 320, 480)
+        spot.setTo(Scalar(255.0, 255.0, 255.0))
+        spot.release()
+
+        Image.wrap(mat).use { doc ->
+            val cleanQn = QualityNetResult(
+                valid = true,
+                blurRisk = 0.04,
+                blurP90 = 0.08,
+                glareRisk = 0.05,
+                glareMax = 0.30,
+                infoCells = 200,
+                glareMap = FloatArray(32 * 32) { 0.05f },
+            )
+            val surnameBox = net.russiandocs.docproc.postprocess.Box(
+                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
+                score = 0.95, cls = 0, label = "Last_name_ru",
+            )
+            val faceBox = net.russiandocs.docproc.postprocess.Box(
+                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
+                score = 0.95, cls = 1, label = "Face",
+            )
+
+            val base = QualityGate.evaluate(
+                docImg = doc,
+                frameShape = 600 to 800,
+                docConf = 0.95,
+                qualityNet = cleanQn,
+                mode = "warn",
+            )
+            assertEquals("pass", base.status)
+
+            val updated = QualityGate.applyFieldGlareCheck(
+                gate = base,
+                docImg = doc,
+                boxes = listOf(surnameBox),
+                glareMap = cleanQn.glareMap,
+            )
+            assertEquals("warn", updated.status)
+            assertTrue(updated.reasons.any { it.code == "glare" && it.severity == "warn" })
+            assertEquals(listOf("Last_name_ru"), updated.metrics["glared_fields"])
+            assertTrue((updated.metrics["field_clip248_max"] as Double) >= 0.9)
+
+            // 2. Negative control: same bright spot inside non-text Face box must NOT warn
+            val baseFace = QualityGate.evaluate(
+                docImg = doc,
+                frameShape = 600 to 800,
+                docConf = 0.95,
+                qualityNet = cleanQn,
+                mode = "warn",
+            )
+            val updatedFace = QualityGate.applyFieldGlareCheck(
+                gate = baseFace,
+                docImg = doc,
+                boxes = listOf(faceBox),
+                glareMap = cleanQn.glareMap,
+            )
+            assertEquals("pass", updatedFace.status)
+            assertEquals(emptyList<String>(), updatedFace.metrics["glared_fields"])
+        }
+
+        // 3. Negative control: clean white-paper scan (photo_median >= 215) must NOT clip-warn
+        val whiteMat = Mat(600, 800, CvType.CV_8UC3, Scalar(232.0, 232.0, 232.0))
+        val wPatch = whiteMat.submat(185, 225, 330, 470)
+        wPatch.setTo(Scalar(250.0, 250.0, 250.0))
+        wPatch.release()
+        Image.wrap(whiteMat).use { whiteDoc ->
+            val surnameBox = net.russiandocs.docproc.postprocess.Box(
+                x1 = 330.0, y1 = 185.0, x2 = 470.0, y2 = 225.0,
+                score = 0.95, cls = 0, label = "Last_name_ru",
+            )
+            val cleanQn = QualityNetResult(
+                valid = true,
+                blurRisk = 0.04,
+                blurP90 = 0.08,
+                glareRisk = 0.03,
+                glareMax = 0.15,
+                infoCells = 200,
+                glareMap = FloatArray(32 * 32) { 0.05f },
+            )
+            val baseWhite = QualityGate.evaluate(
+                docImg = whiteDoc,
+                frameShape = 600 to 800,
+                docConf = 0.95,
+                qualityNet = cleanQn,
+                mode = "warn",
+            )
+            val updatedWhite = QualityGate.applyFieldGlareCheck(
+                gate = baseWhite,
+                docImg = whiteDoc,
+                boxes = listOf(surnameBox),
+                glareMap = cleanQn.glareMap,
+            )
+            assertEquals("pass", updatedWhite.status)
+            assertEquals(emptyList<String>(), updatedWhite.metrics["glared_fields"])
+
+            // 4. Positive control: QualityNet 32x32 glareMap cell >= 0.48 inside Last_name_ru warns even on white paper
+            val hotMap = FloatArray(32 * 32) { 0.05f }
+            // scale = 512 / 800 = 0.64; x in [330..470]*0.64/16 = [13..18], y in [185..225]*0.64/16 = [7..8]
+            hotMap[8 * 32 + 15] = 0.62f
+            val baseHot = QualityGate.evaluate(
+                docImg = whiteDoc,
+                frameShape = 600 to 800,
+                docConf = 0.95,
+                qualityNet = cleanQn.copy(glareMap = hotMap),
+                mode = "warn",
+            )
+            val updatedHot = QualityGate.applyFieldGlareCheck(
+                gate = baseHot,
+                docImg = whiteDoc,
+                boxes = listOf(surnameBox),
+                glareMap = hotMap,
+            )
+            assertEquals("warn", updatedHot.status)
+            assertEquals(listOf("Last_name_ru"), updatedHot.metrics["glared_fields"])
+            assertTrue((updatedHot.metrics["field_glare_max"] as Double) >= 0.60)
+        }
+    }
+
+    @Test
     fun qualityNetRealOnnxCrispVsBlurredIfModelsPresent() {
         val candidates = listOfNotNull(
             System.getenv("RDOCS_MODELS_ROOT")?.let { File(it) },

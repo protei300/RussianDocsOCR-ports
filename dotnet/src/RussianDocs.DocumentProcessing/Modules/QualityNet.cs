@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using OpenCvSharp;
 using RussianDocs.DocumentProcessing.Config;
 using RussianDocs.DocumentProcessing.Imaging;
@@ -15,7 +16,8 @@ public sealed record QualityNetResult(
     double BlurP90,
     double GlareMax,
     double GlareP95,
-    int InfoCells)
+    int InfoCells,
+    [property: JsonIgnore] float[]? GlareMap = null)
 {
     public static QualityNetResult Invalid { get; } = new(false, 0, 0, 0, 0, 0, 0, 0);
 }
@@ -238,7 +240,8 @@ public sealed class QualityNet : IDisposable
             BlurP90: Ops.RoundHalfEven(Percentile(bVals, 90.0), 4),
             GlareMax: Ops.RoundHalfEven(gVals[^1], 4),
             GlareP95: Ops.RoundHalfEven(Percentile(gVals, 95.0), 4),
-            InfoCells: bVals.Count);
+            InfoCells: bVals.Count,
+            GlareMap: gmap.ToArray());
     }
 
     /// <summary>Evaluates a rectified RGB document image for blur and glare.</summary>

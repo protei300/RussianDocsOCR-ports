@@ -30,6 +30,7 @@ public data class QualityNetResult(
     val glareMax: Double = 0.0,
     val glareP95: Double = 0.0,
     val infoCells: Int = 0,
+    val glareMap: FloatArray? = null,
 )
 
 /**
@@ -275,6 +276,7 @@ public class QualityNet private constructor(
                 glareMax = PyNum.roundDecimal(gMax, 4),
                 glareP95 = PyNum.roundDecimal(percentileSorted(gVals, 95.0), 4),
                 infoCells = selCount,
+                glareMap = sp.copyOfRange(gOff, gOff + cellCount),
             )
         }
 

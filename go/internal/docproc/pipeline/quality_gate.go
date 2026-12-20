@@ -9,6 +9,7 @@ import (
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/geometry"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/imaging"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/modules"
+	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/postprocess"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/tensor"
 )
 
@@ -35,6 +36,10 @@ type QualityGateThresholds struct {
 	QnBlurP90Warn  float64
 	QnGlareWarn    float64
 	QnGlareMaxWarn float64
+	// Localized field-aware glare thresholds (calibrated on samples/ + Passports_Damir)
+	QnFieldGlareWarn               float64
+	FieldClip248Warn               float64
+	FieldClipWhitePaperMedianGuard float64
 
 	// Deterministic 12-cell Reblur physics + Laplacian fallback thresholds
 	ReblurMedianReject     float64
@@ -99,6 +104,10 @@ func DefaultQualityGateThresholds() QualityGateThresholds {
 		QnBlurP90Warn:  0.32,
 		QnGlareWarn:    0.72,
 		QnGlareMaxWarn: 0.82,
+
+		QnFieldGlareWarn:               0.48,
+		FieldClip248Warn:               0.25,
+		FieldClipWhitePaperMedianGuard: 215.0,
 
 		ReblurMedianReject:     0.28,
 		ReblurMedianWarn:       0.37,
@@ -1174,4 +1183,185 @@ func evaluateQualityGateCore(
 		Reasons: reasons,
 		Metrics: metrics,
 	}
+}
+
+var nonTextFieldLabels = map[string]bool{
+	"Face":       true,
+	"Signature":  true,
+	"Stamp":      true,
+	"CoatOfArms": true,
+}
+
+func metricFloat64(metrics map[string]any, key string) (float64, bool) {
+	v, ok := metrics[key]
+	if !ok || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case float32:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case int64:
+		return float64(n), true
+	default:
+		return 0, false
+	}
+}
+
+// ApplyFieldGlareCheck projects localized glare signals onto detected text-field bounding boxes.
+// Mirrors pipeline/quality_gate.py::apply_field_glare_check.
+//
+// Runs after TextFieldsDetector without extra model calls:
+//   - Projects the already-computed 32x32 QualityNet glare map onto each text box
+//     (>= QnFieldGlareWarn catches soft glare haze over a single field);
+//   - Measures full-resolution saturated pixel fraction (gray >= 248) inside each text box
+//     when photo_median < FieldClipWhitePaperMedianGuard (protects white-paper scans while
+//     catching small intense specular spots directly over a surname/number).
+func ApplyFieldGlareCheck(
+	gate *QualityGateResult,
+	docImg imaging.Image,
+	boxes []postprocess.Box,
+	glareMap []float32,
+	thr QualityGateThresholds,
+) *QualityGateResult {
+	if gate == nil || docImg.Empty() || len(boxes) == 0 {
+		return gate
+	}
+	h, w := docImg.Height(), docImg.Width()
+	if h <= 0 || w <= 0 {
+		return gate
+	}
+
+	if gate.Metrics == nil {
+		gate.Metrics = map[string]any{}
+	}
+	pMed, hasPMed := metricFloat64(gate.Metrics, "photo_median")
+	allowClip := hasPMed && pMed < thr.FieldClipWhitePaperMedianGuard
+
+	var gray []byte
+	hasGray := false
+	if allowClip {
+		gBytes, gw, gh, ok := toGrayBytes(docImg)
+		if ok && gw == w && gh == h && len(gBytes) >= w*h {
+			gray = gBytes
+			hasGray = true
+		}
+	}
+
+	const grid = modules.QualityNetGridSize
+	const gridPlane = grid * grid
+	hasGmap := len(glareMap) == gridPlane
+
+	maxSide := h
+	if w > maxSide {
+		maxSide = w
+	}
+	scale := math.Min(1.0, float64(modules.QualityNetInputSize)/float64(maxSide))
+
+	maxFieldQn := 0.0
+	maxFieldClip := 0.0
+	glaredFields := []string{}
+	seenFields := map[string]bool{}
+
+	for _, b := range boxes {
+		label := b.Label
+		if label == "" || nonTextFieldLabels[label] {
+			continue
+		}
+		if b.X2 <= b.X1 || b.Y2 <= b.Y1 {
+			continue
+		}
+
+		qnVal := 0.0
+		if hasGmap {
+			gx1 := clampInt(int(math.Floor(b.X1*scale/16.0)), 0, grid-1)
+			gy1 := clampInt(int(math.Floor(b.Y1*scale/16.0)), 0, grid-1)
+			x2Adj := math.Max(b.X1, b.X2-1e-3)
+			y2Adj := math.Max(b.Y1, b.Y2-1e-3)
+			gx2 := clampInt(int(math.Floor(x2Adj*scale/16.0)), gx1, grid-1)
+			gy2 := clampInt(int(math.Floor(y2Adj*scale/16.0)), gy1, grid-1)
+
+			qnVal = float64(glareMap[gy1*grid+gx1])
+			for gy := gy1; gy <= gy2; gy++ {
+				row := gy * grid
+				for gx := gx1; gx <= gx2; gx++ {
+					if v := float64(glareMap[row+gx]); v > qnVal {
+						qnVal = v
+					}
+				}
+			}
+			if qnVal > maxFieldQn {
+				maxFieldQn = qnVal
+			}
+		}
+
+		clipVal := 0.0
+		if hasGray {
+			ix1 := clampInt(int(math.RoundToEven(b.X1)), 0, w-1)
+			iy1 := clampInt(int(math.RoundToEven(b.Y1)), 0, h-1)
+			ix2 := clampInt(int(math.RoundToEven(b.X2)), ix1+1, w)
+			iy2 := clampInt(int(math.RoundToEven(b.Y2)), iy1+1, h)
+			total := 0
+			sat := 0
+			for y := iy1; y < iy2; y++ {
+				row := y * w
+				for x := ix1; x < ix2; x++ {
+					total++
+					if gray[row+x] >= 248 {
+						sat++
+					}
+				}
+			}
+			if total > 0 {
+				clipVal = float64(sat) / float64(total)
+				if clipVal > maxFieldClip {
+					maxFieldClip = clipVal
+				}
+			}
+		}
+
+		if qnVal >= thr.QnFieldGlareWarn || clipVal >= thr.FieldClip248Warn {
+			if !seenFields[label] {
+				seenFields[label] = true
+				glaredFields = append(glaredFields, label)
+			}
+		}
+	}
+
+	if hasGmap {
+		gate.Metrics["field_glare_max"] = tensor.RoundHalfEven(maxFieldQn, 4)
+	} else {
+		gate.Metrics["field_glare_max"] = nil
+	}
+	if hasGray {
+		gate.Metrics["field_clip248_max"] = tensor.RoundHalfEven(maxFieldClip, 4)
+	} else {
+		gate.Metrics["field_clip248_max"] = nil
+	}
+	gate.Metrics["glared_fields"] = glaredFields
+
+	if len(glaredFields) > 0 {
+		hasGlare := false
+		for _, r := range gate.Reasons {
+			if r.Code == "glare" {
+				hasGlare = true
+				break
+			}
+		}
+		if !hasGlare {
+			if maxFieldClip >= thr.FieldClip248Warn && maxFieldQn < thr.QnFieldGlareWarn {
+				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldClip, thr.FieldClip248Warn))
+			} else {
+				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldQn, thr.QnFieldGlareWarn))
+			}
+		}
+		if gate.Status == "pass" {
+			gate.Status = "warn"
+		}
+	}
+
+	return gate
 }

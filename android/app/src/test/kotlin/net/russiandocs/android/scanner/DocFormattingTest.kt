@@ -63,6 +63,47 @@ class DocFormattingTest {
     }
 
     @Test
+    fun buildQualityChipsShowsGlaredFieldNamesAndFormatsDiagnostics() {
+        val singleFieldGate = QualityGateResult(
+            status = "warn",
+            mode = "warn",
+            stopped = false,
+            reasons = listOf(QualityGateReason("glare", "warn", 0.49, 0.25)),
+            metrics = mapOf(
+                "qn_blur_risk" to 0.01,
+                "qn_glare_risk" to 0.03,
+                "qn_glare_max" to 0.73,
+                "field_glare_max" to 0.45,
+                "field_clip248_max" to 0.49,
+                "glared_fields" to listOf("Last_name_ru"),
+            ),
+        )
+        assertEquals(
+            listOf(QualityChipData("Блик: Фамилия", ok = false)),
+            DocFormatting.buildQualityChips(singleFieldGate),
+        )
+        assertEquals(
+            "QualityGate=warn · blur=0.01 · glare=0.03(max 0.73) · fGlare=0.45 · fClip=0.49",
+            DocFormatting.formatQualityDiagnostics(singleFieldGate),
+        )
+        assertNull(DocFormatting.formatQualityDiagnostics(null))
+
+        val multiFieldGate = QualityGateResult(
+            status = "warn",
+            mode = "warn",
+            stopped = false,
+            reasons = listOf(QualityGateReason("glare", "warn", 0.62, 0.48)),
+            metrics = mapOf(
+                "glared_fields" to listOf("Last_name_ru", "First_name_ru", "Birth_date"),
+            ),
+        )
+        assertEquals(
+            listOf(QualityChipData("Блик: Фамилия, Имя +1", ok = false)),
+            DocFormatting.buildQualityChips(multiFieldGate),
+        )
+    }
+
+    @Test
     fun legacyMapOverloadAlwaysReturnsEmpty() {
         val legacy = mapOf(
             "Blur" to "bad",

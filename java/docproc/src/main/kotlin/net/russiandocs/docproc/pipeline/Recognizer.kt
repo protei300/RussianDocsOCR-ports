@@ -922,8 +922,9 @@ public class Recognizer(
             results.canvas = deskewed
 
             // ---- Layer B: QualityNet v2 + QualityGate (post-deskew, pre-TextFields) -----------
+            var qnResult: QualityNetResult? = null
             if (gateMode != "off") {
-                val qnResult: QualityNetResult? = withQualityNet { it?.predict(deskewed) }
+                qnResult = withQualityNet { it?.predict(deskewed) }
                 val gate = QualityGate.evaluate(
                     docImg = deskewed,
                     frameShape = frame.height to frame.width,
@@ -988,6 +989,14 @@ public class Recognizer(
             results.boxes = fields.map { f ->
                 RawBox(f.box.x1, f.box.y1, f.box.x2, f.box.y2, f.box.conf, f.box.cls, f.box.label)
             }.toMutableList()
+            if (gateMode != "off" && results.qualityGate != null && fields.isNotEmpty()) {
+                results.qualityGate = QualityGate.applyFieldGlareCheck(
+                    gate = results.qualityGate!!,
+                    docImg = deskewed,
+                    boxes = fields.map { it.box },
+                    glareMap = qnResult?.glareMap,
+                )
+            }
 
             // `pipeline/mrz_reading.py::Pipeline._note_mrz_zone`, called from `_fields_detector`: built from the RAW
             // detector boxes, right after field detection and before splitting — nothing here rewrites `fields.bbox`,

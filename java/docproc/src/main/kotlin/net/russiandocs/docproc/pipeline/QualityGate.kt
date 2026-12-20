@@ -6,6 +6,7 @@ import net.russiandocs.docproc.imaging.Image
 import net.russiandocs.docproc.imaging.Pt
 import net.russiandocs.docproc.modules.DocBox
 import net.russiandocs.docproc.modules.QualityNetResult
+import net.russiandocs.docproc.postprocess.Box
 import net.russiandocs.docproc.tensors.PyNum
 import org.opencv.core.Core
 import org.opencv.core.CvType
@@ -41,6 +42,10 @@ public data class QualityGateThresholds(
     val qnBlurP90Warn: Double = 0.32,
     val qnGlareWarn: Double = 0.72,
     val qnGlareMaxWarn: Double = 0.82,
+    // Localized field-aware glare thresholds (calibrated on samples/ + Passports_Damir)
+    val qnFieldGlareWarn: Double = 0.48,
+    val fieldClip248Warn: Double = 0.25,
+    val fieldClipWhitePaperMedianGuard: Double = 215.0,
 
     // Deterministic 12-cell Reblur physics + Laplacian fallback when QualityNet is unavailable
     val reblurMedianReject: Double = 0.28,
@@ -385,6 +390,120 @@ public object QualityGate {
             reasons = reasons,
             metrics = metrics,
         )
+    }
+
+    private val NON_TEXT_FIELD_LABELS: Set<String> = setOf("Face", "Signature", "Stamp", "CoatOfArms")
+
+    /**
+     * Projects localized glare signals onto detected text-field bounding boxes without extra model runs:
+     * - 32x32 QualityNet glare map (`>= 0.48` catches diffused glare haze over a field);
+     * - full-resolution saturated pixel fraction (`gray >= 248`, `>= 0.25`) gated by
+     *   `photo_median < 215` (protects white-paper scans while catching small intense specular
+     *   spots directly over a surname/number).
+     */
+    public fun applyFieldGlareCheck(
+        gate: QualityGateResult,
+        docImg: Image?,
+        boxes: List<Box>,
+        glareMap: FloatArray? = null,
+        thresholds: QualityGateThresholds = DEFAULT_THRESHOLDS,
+    ): QualityGateResult {
+        if (docImg == null || docImg.isEmpty || docImg.width <= 0 || docImg.height <= 0 || boxes.isEmpty()) {
+            return gate
+        }
+        val h = docImg.height
+        val w = docImg.width
+        val pMed = (gate.metrics["photo_median"] as? Number)?.toDouble()
+        val allowClip = pMed != null && pMed < thresholds.fieldClipWhitePaperMedianGuard
+        val hasGmap = glareMap != null && glareMap.size >= 32 * 32
+
+        val grayMat = if (allowClip) toGrayU8Mat(docImg.mat) else null
+        try {
+            val grayBytes = if (grayMat != null) readContinuousU8(grayMat) else null
+            val scale = min(1.0, 512.0 / max(h, w).toDouble())
+            var maxFieldQn = 0.0
+            var maxFieldClip = 0.0
+            val glaredFields = ArrayList<String>()
+            val seen = HashSet<String>()
+
+            for (box in boxes) {
+                val label = box.label
+                if (label.isEmpty() || label in NON_TEXT_FIELD_LABELS) continue
+                if (box.x2 <= box.x1 || box.y2 <= box.y1) continue
+
+                var qnVal = 0.0
+                if (hasGmap) {
+                    val gm = glareMap!!
+                    val gx1 = floor(box.x1 * scale / 16.0).toInt().coerceIn(0, 31)
+                    val gy1 = floor(box.y1 * scale / 16.0).toInt().coerceIn(0, 31)
+                    val gx2 = floor(max(box.x1, box.x2 - 1e-3) * scale / 16.0).toInt().coerceIn(gx1, 31)
+                    val gy2 = floor(max(box.y1, box.y2 - 1e-3) * scale / 16.0).toInt().coerceIn(gy1, 31)
+                    for (gy in gy1..gy2) {
+                        val rowOff = gy * 32
+                        for (gx in gx1..gx2) {
+                            val v = gm[rowOff + gx].toDouble()
+                            if (v > qnVal) qnVal = v
+                        }
+                    }
+                    if (qnVal > maxFieldQn) maxFieldQn = qnVal
+                }
+
+                var clipVal = 0.0
+                if (grayBytes != null) {
+                    val ix1 = PyNum.roundHalfEvenToInt(box.x1).coerceIn(0, w - 1)
+                    val iy1 = PyNum.roundHalfEvenToInt(box.y1).coerceIn(0, h - 1)
+                    val ix2 = PyNum.roundHalfEvenToInt(box.x2).coerceIn(ix1 + 1, w)
+                    val iy2 = PyNum.roundHalfEvenToInt(box.y2).coerceIn(iy1 + 1, h)
+                    var clipped = 0
+                    val total = (iy2 - iy1) * (ix2 - ix1)
+                    if (total > 0) {
+                        for (y in iy1 until iy2) {
+                            val rowOff = y * w
+                            for (x in ix1 until ix2) {
+                                if ((grayBytes[rowOff + x].toInt() and 0xFF) >= 248) clipped++
+                            }
+                        }
+                        clipVal = clipped.toDouble() / total.toDouble()
+                        if (clipVal > maxFieldClip) maxFieldClip = clipVal
+                    }
+                }
+
+                if (qnVal >= thresholds.qnFieldGlareWarn || clipVal >= thresholds.fieldClip248Warn) {
+                    if (seen.add(label)) {
+                        glaredFields += label
+                    }
+                }
+            }
+
+            val updatedMetrics = LinkedHashMap<String, Any?>(gate.metrics)
+            updatedMetrics["field_glare_max"] = if (hasGmap) PyNum.roundDecimal(maxFieldQn, 4) else null
+            updatedMetrics["field_clip248_max"] = if (grayBytes != null) PyNum.roundDecimal(maxFieldClip, 4) else null
+            updatedMetrics["glared_fields"] = glaredFields
+
+            val updatedReasons = ArrayList<QualityGateReason>(gate.reasons)
+            var updatedStatus = gate.status
+            if (glaredFields.isNotEmpty()) {
+                val hasGlare = updatedReasons.any { it.code == "glare" }
+                if (!hasGlare) {
+                    if (maxFieldClip >= thresholds.fieldClip248Warn && maxFieldQn < thresholds.qnFieldGlareWarn) {
+                        updatedReasons += reason("glare", "warn", maxFieldClip, thresholds.fieldClip248Warn)
+                    } else {
+                        updatedReasons += reason("glare", "warn", maxFieldQn, thresholds.qnFieldGlareWarn)
+                    }
+                }
+                if (updatedStatus == "pass") {
+                    updatedStatus = "warn"
+                }
+            }
+
+            return gate.copy(
+                status = updatedStatus,
+                reasons = updatedReasons,
+                metrics = updatedMetrics,
+            )
+        } finally {
+            grayMat?.release()
+        }
     }
 
     /** Inner-94% grayscale 256-bin histogram photometry and normalized Laplacian sharpness. */

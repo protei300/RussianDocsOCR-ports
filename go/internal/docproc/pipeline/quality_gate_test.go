@@ -8,6 +8,7 @@ import (
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/imaging"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/inference"
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/modules"
+	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/postprocess"
 )
 
 func f64ptr(v float64) *float64 { return &v }
@@ -96,6 +97,9 @@ func TestDefaultQualityGateThresholds(t *testing.T) {
 	if thr.QnBlurReject != 0.58 || thr.QnBlurWarn != 0.22 || thr.QnBlurP90Warn != 0.32 ||
 		thr.QnGlareWarn != 0.72 || thr.QnGlareMaxWarn != 0.82 {
 		t.Fatalf("unexpected QualityNet thresholds: %+v", thr)
+	}
+	if thr.QnFieldGlareWarn != 0.48 || thr.FieldClip248Warn != 0.25 || thr.FieldClipWhitePaperMedianGuard != 215.0 {
+		t.Fatalf("unexpected field glare thresholds: %+v", thr)
 	}
 	if thr.DocConfReject != 0.35 || thr.DocConfWarn != 0.75 {
 		t.Fatalf("unexpected DocConf thresholds: %+v", thr)
@@ -387,6 +391,9 @@ func TestSummarizeQualityNetOutputs(t *testing.T) {
 	if out.BlurP50 != 0.4 || out.BlurP90 != 0.72 || out.GlareMax != 0.8 || out.GlareP95 != 0.76 {
 		t.Fatalf("unexpected percentiles: %+v", out)
 	}
+	if len(out.GlareMap) != plane || out.GlareMap[g] != float32(4)*0.2 {
+		t.Fatalf("unexpected GlareMap len=%d cell[1,0]=%v", len(out.GlareMap), out.GlareMap[g])
+	}
 
 	// Fewer than 4 info cells -> falls back to all valid cells (16).
 	for i := 0; i < 5; i++ {
@@ -450,5 +457,135 @@ func TestQualityNetRealONNXSmoke(t *testing.T) {
 	}
 	if qg.Metrics["blur_source"] != "quality_net" {
 		t.Fatalf("expected blur_source=quality_net, got %v", qg.Metrics["blur_source"])
+	}
+}
+
+func makeUniformGrayWithSpot(t *testing.T, w, h int, bg byte, x1, y1, x2, y2 int, spot byte) imaging.Image {
+	t.Helper()
+	buf := make([]byte, w*h)
+	for i := range buf {
+		buf[i] = bg
+	}
+	for y := y1; y < y2; y++ {
+		for x := x1; x < x2; x++ {
+			buf[y*w+x] = spot
+		}
+	}
+	img, err := imaging.NewGrayFromBytes(buf, w, h)
+	if err != nil {
+		t.Fatalf("NewGrayFromBytes: %v", err)
+	}
+	return img
+}
+
+func assertGlaredFields(t *testing.T, gate *QualityGateResult, want []string) {
+	t.Helper()
+	raw, ok := gate.Metrics["glared_fields"]
+	if !ok {
+		t.Fatalf("glared_fields missing from metrics: %+v", gate.Metrics)
+	}
+	got, ok := raw.([]string)
+	if !ok {
+		t.Fatalf("glared_fields has unexpected type %T: %v", raw, raw)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("glared_fields = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("glared_fields = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestApplyFieldGlareCheck(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	const w, h = 512, 512
+
+	// Positive control 1: localized 255 spot covering >25% of Last_name_ru box on non-white doc.
+	spotImg := makeUniformGrayWithSpot(t, w, h, 160, 100, 100, 200, 140, 255)
+	defer spotImg.Close()
+	gate1 := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 160.0},
+	}
+	boxes1 := []postprocess.Box{
+		{X1: 100, Y1: 100, X2: 200, Y2: 140, Conf: 0.95, Cls: 0, Label: "Last_name_ru"},
+	}
+	ApplyFieldGlareCheck(gate1, spotImg, boxes1, nil, thr)
+	if gate1.Status != "warn" {
+		t.Fatalf("pos1: status = %q, want warn", gate1.Status)
+	}
+	assertGlaredFields(t, gate1, []string{"Last_name_ru"})
+	if r, ok := reasonByCode(gate1, "glare"); !ok || r.Severity != "warn" {
+		t.Fatalf("pos1: expected glare warn reason, got %+v", gate1.Reasons)
+	}
+	if gate1.Metrics["field_glare_max"] != nil {
+		t.Fatalf("pos1: expected field_glare_max=nil without glare map, got %v", gate1.Metrics["field_glare_max"])
+	}
+	if clip, ok := gate1.Metrics["field_clip248_max"].(float64); !ok || clip < thr.FieldClip248Warn {
+		t.Fatalf("pos1: expected field_clip248_max >= %v, got %v", thr.FieldClip248Warn, gate1.Metrics["field_clip248_max"])
+	}
+
+	// Negative control 1: identical 255 spot inside Face must be ignored.
+	gate2 := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 160.0},
+	}
+	boxes2 := []postprocess.Box{
+		{X1: 100, Y1: 100, X2: 200, Y2: 140, Conf: 0.95, Cls: 1, Label: "Face"},
+	}
+	ApplyFieldGlareCheck(gate2, spotImg, boxes2, nil, thr)
+	if gate2.Status != "pass" {
+		t.Fatalf("neg1: status = %q, want pass", gate2.Status)
+	}
+	assertGlaredFields(t, gate2, []string{})
+	if _, ok := reasonByCode(gate2, "glare"); ok {
+		t.Fatalf("neg1: Face box must not trigger glare reason, got %+v", gate2.Reasons)
+	}
+
+	// Negative control 2: bright white-paper scan (photo_median >= 215) suppresses clip check.
+	whiteImg := makeUniformGrayWithSpot(t, w, h, 240, 100, 100, 200, 140, 255)
+	defer whiteImg.Close()
+	gate3 := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 230.0},
+	}
+	ApplyFieldGlareCheck(gate3, whiteImg, boxes1, nil, thr)
+	if gate3.Status != "pass" {
+		t.Fatalf("neg2: status = %q, want pass", gate3.Status)
+	}
+	assertGlaredFields(t, gate3, []string{})
+	if gate3.Metrics["field_clip248_max"] != nil {
+		t.Fatalf("neg2: expected field_clip248_max=nil on white-paper scan, got %v", gate3.Metrics["field_clip248_max"])
+	}
+
+	// Positive control 2: QualityNet glareMap cell 0.62 inside Last_name_ru triggers warn even on white paper.
+	const g = modules.QualityNetGridSize
+	glareMap := make([]float32, g*g)
+	// Box [100..200] x [100..140] on 512x512 maps to cells gx in [6..12], gy in [6..8].
+	glareMap[7*g+8] = 0.62
+	gate4 := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 230.0},
+	}
+	ApplyFieldGlareCheck(gate4, whiteImg, boxes1, glareMap, thr)
+	if gate4.Status != "warn" {
+		t.Fatalf("pos2: status = %q, want warn", gate4.Status)
+	}
+	assertGlaredFields(t, gate4, []string{"Last_name_ru"})
+	if r, ok := reasonByCode(gate4, "glare"); !ok || r.Severity != "warn" || r.Value != 0.62 || r.Threshold != thr.QnFieldGlareWarn {
+		t.Fatalf("pos2: unexpected glare reason: %+v", gate4.Reasons)
+	}
+	if qnMax, ok := gate4.Metrics["field_glare_max"].(float64); !ok || qnMax != 0.62 {
+		t.Fatalf("pos2: field_glare_max = %v, want 0.62", gate4.Metrics["field_glare_max"])
 	}
 }

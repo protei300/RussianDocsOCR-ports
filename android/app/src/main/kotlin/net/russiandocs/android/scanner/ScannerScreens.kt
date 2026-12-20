@@ -585,6 +585,20 @@ fun ResultScreen(
                             }
                         }
 
+                        if (showDiagnostics) {
+                            val qDiag = remember(data.qualityGate) {
+                                DocFormatting.formatQualityDiagnostics(data.qualityGate)
+                            }
+                            if (qDiag != null) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = qDiag,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+
                         AnimatedVisibility(visible = showPreview && activePreviewBmp != null) {
                             activePreviewBmp?.let { bmp ->
                                 Column {
