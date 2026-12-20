@@ -60,7 +60,7 @@ func ClampedCrop(src Image, x1, y1, x2, y2 int) (Image, error) {
 		// Zero-area after clamping. Return an empty 0x0 image of the right type;
 		// callers that need a placeholder patch build one themselves, exactly as
 		// OCRv2Preprocessing does.
-		return Image{mat: gocv.NewMatWithSize(0, 0, gocv.MatTypeCV8UC3)}, nil
+		return trackMat(gocv.NewMatWithSize(0, 0, gocv.MatTypeCV8UC3)), nil
 	}
 
 	region := src.mat.Region(image.Rect(x1, y1, x2, y2))
@@ -69,7 +69,7 @@ func ClampedCrop(src Image, x1, y1, x2, y2 int) (Image, error) {
 	// reused and rebound across stages, and a view would change under the caller --
 	// the same class of bug the service hit by reading PipelineResults after the
 	// lease was released.
-	return Image{mat: region.Clone()}, nil
+	return trackMat(region.Clone()), nil
 }
 
 func clamp(v, lo, hi int) int {

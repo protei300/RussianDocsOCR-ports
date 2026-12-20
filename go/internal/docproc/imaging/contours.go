@@ -32,7 +32,7 @@ func ThresholdOtsu(src Image, invert bool) (Image, float64) {
 	}
 	dst := gocv.NewMat()
 	t := gocv.Threshold(src.mat, &dst, 0, 255, typ)
-	return Image{mat: dst}, float64(t)
+	return trackMat(dst), float64(t)
 }
 
 // ThresholdFixed binarises at a fixed value (255 where src > thresh, else 0) -
@@ -40,7 +40,7 @@ func ThresholdOtsu(src Image, invert bool) (Image, float64) {
 func ThresholdFixed(src Image, thresh float64) Image {
 	dst := gocv.NewMat()
 	gocv.Threshold(src.mat, &dst, float32(thresh), 255, gocv.ThresholdBinary)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // FindExternalContours returns the outer contours of a binary mask, largest first is
@@ -202,7 +202,7 @@ func WarpPerspectiveQuadMatrix(src Image, quad []Point, width, height int) (Imag
 		dst.Close()
 		return Image{}, M, fmt.Errorf("imaging: warpPerspective: %w", err)
 	}
-	return Image{mat: dst}, M, nil
+	return trackMat(dst), M, nil
 }
 
 // RotationMatrix2D builds OpenCV's 2x3 affine rotation matrix by hand.
@@ -265,7 +265,7 @@ func WarpAffine(src Image, m gocv.Mat, width, height int,
 	dst := gocv.NewMat()
 	gocv.WarpAffineWithParams(src.mat, &dst, m, image.Pt(width, height),
 		interp, mode, blackScalar())
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // HStack and VStack join two images along an axis, for the two-page passport spread.
@@ -275,7 +275,7 @@ func HStack(a, b Image) (Image, error) {
 		dst.Close()
 		return Image{}, fmt.Errorf("imaging: hconcat: %w", err)
 	}
-	return Image{mat: dst}, nil
+	return trackMat(dst), nil
 }
 
 func VStack(a, b Image) (Image, error) {
@@ -284,7 +284,7 @@ func VStack(a, b Image) (Image, error) {
 		dst.Close()
 		return Image{}, fmt.Errorf("imaging: vconcat: %w", err)
 	}
-	return Image{mat: dst}, nil
+	return trackMat(dst), nil
 }
 
 // RowSums returns the per-row sum of a single-channel 8-bit image, as int64.

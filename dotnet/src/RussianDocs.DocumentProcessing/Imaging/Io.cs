@@ -38,6 +38,10 @@ public static class Io
     /// </summary>
     public static Image DecodeRgb(byte[] data)
     {
+        if (data is null || data.Length == 0)
+        {
+            throw new InvalidDataException($"imaging: decoded an empty image ({data?.Length ?? 0} bytes)");
+        }
         Mat bgr = Cv2.ImDecode(data, ImreadModes.Color);
         if (bgr is null || bgr.Empty())
         {
@@ -66,6 +70,10 @@ public static class Io
     public static bool TryDecodeSize(byte[] data, out int width, out int height)
     {
         width = height = 0;
+        if (data is null || data.Length == 0)
+        {
+            return false;
+        }
         Mat? mat = null;
         try
         {

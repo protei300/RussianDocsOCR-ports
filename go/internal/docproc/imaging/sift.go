@@ -273,7 +273,7 @@ func WarpByHomography(src Image, H [3][3]float64, width, height int, replicate b
 	dst := gocv.NewMat()
 	gocv.WarpPerspectiveWithParams(src.mat, &dst, m, image.Pt(width, height),
 		gocv.InterpolationLinear, border, blackScalar())
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // FindHomographyLeastSquares is cv2.findHomography(src, dst, 0): the least-squares homography of

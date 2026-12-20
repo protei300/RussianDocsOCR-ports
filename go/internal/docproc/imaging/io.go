@@ -47,7 +47,7 @@ func DecodeRGB(data []byte) (Image, error) {
 	}
 	rgb := gocv.NewMat()
 	gocv.CvtColor(bgr, &rgb, gocv.ColorBGRToRGB)
-	return Image{mat: rgb}, nil
+	return trackMat(rgb), nil
 }
 
 // DecodeSize returns the pixel dimensions of an encoded image, or ok=false if it cannot be
@@ -90,7 +90,7 @@ func LoadRGB(path string) (Image, error) {
 func Resize(src Image, width, height int, interp Interpolation) Image {
 	dst := gocv.NewMat()
 	gocv.Resize(src.mat, &dst, image.Pt(width, height), 0, 0, gocv.InterpolationFlags(interp))
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // FitToLongestSide is Pipeline._prepare_image's resize step
@@ -134,14 +134,14 @@ func FitToLongestSide(src Image, imgSize int) Image {
 func ToBGR(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.CvtColor(src.mat, &dst, gocv.ColorRGBToBGR)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // ToGray converts RGB to single-channel grey (the deskewer's first step).
 func ToGray(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.CvtColor(src.mat, &dst, gocv.ColorRGBToGray)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // Rotate90CCW rotates counter-clockwise. DocTypeAngles applies it angle/90 times to
@@ -149,7 +149,7 @@ func ToGray(src Image) Image {
 func Rotate90CCW(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.Rotate(src.mat, &dst, gocv.Rotate90CounterClockwise)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // CopyMakeBorderConstant pads with a constant colour.
@@ -160,7 +160,7 @@ func CopyMakeBorderConstant(src Image, top, bottom, left, right int, r, g, b uin
 	dst := gocv.NewMat()
 	gocv.CopyMakeBorder(src.mat, &dst, top, bottom, left, right, gocv.BorderConstant,
 		color.RGBA{R: r, G: g, B: b, A: 0})
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // ResizeArea downscales with AREA AVERAGING rather than the InterLinear the pipeline uses
@@ -223,5 +223,5 @@ func writeEncoded(path string, rgb Image, ext string, params []int) error {
 func ResizeAreaBy(src Image, f float64) Image {
 	dst := gocv.NewMat()
 	gocv.Resize(src.mat, &dst, image.Point{}, f, f, gocv.InterpolationFlags(InterArea))
-	return Image{mat: dst}
+	return trackMat(dst)
 }

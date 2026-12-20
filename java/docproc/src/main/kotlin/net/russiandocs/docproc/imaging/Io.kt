@@ -43,6 +43,9 @@ public object Io {
      * one, and cv2 never cared because it sniffs too.
      */
     public fun decodeRgb(data: ByteArray): Image {
+        if (data.isEmpty()) {
+            throw IllegalArgumentException("imaging: decoded an empty image (0 bytes)")
+        }
         val buffer = MatOfByte(*data)
         val bgr = try {
             Imgcodecs.imdecode(buffer, Imgcodecs.IMREAD_COLOR)

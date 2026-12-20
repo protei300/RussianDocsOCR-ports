@@ -89,9 +89,9 @@ func (m FloatMask) Threshold(filter float64) Image {
 	}
 	mat, err := gocv.NewMatFromBytes(m.h, m.w, gocv.MatTypeCV8U, buf)
 	if err != nil {
-		return Image{mat: gocv.NewMatWithSize(m.h, m.w, gocv.MatTypeCV8U)}
+		return trackMat(gocv.NewMatWithSize(m.h, m.w, gocv.MatTypeCV8U))
 	}
-	return Image{mat: mat}
+	return trackMat(mat)
 }
 
 func float32sToBytes(v []float32) []byte {

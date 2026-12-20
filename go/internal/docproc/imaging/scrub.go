@@ -44,7 +44,7 @@ func (i Image) ZeroAndClose() {
 // For tests that must look at a buffer AFTER its owner zeroed and released it — the only way to
 // prove the zeroing happened without reading freed memory. Nothing in the pipeline uses it.
 func (i Image) Share() Image {
-	return Image{mat: i.mat.Region(image.Rect(0, 0, i.Width(), i.Height()))}
+	return trackMat(i.mat.Region(image.Rect(0, 0, i.Width(), i.Height())))
 }
 
 // IsAllZero reports whether every byte of the pixel buffer is 0 (false for an empty image).
@@ -79,7 +79,7 @@ func DecodeRGBScrubbed(data []byte) (Image, error) {
 		unsafe.Pointer(dst.Ptr()))
 	switch {
 	case rc == 0:
-		return Image{mat: dst}, nil
+		return trackMat(dst), nil
 	case rc == 1:
 		_ = dst.Close()
 		return Image{}, ErrNotDecoded

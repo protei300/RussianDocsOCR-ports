@@ -110,7 +110,7 @@ func RemapVerticalDisplacement(src Image, v []float32, w, h int) Image {
 
 	dst := gocv.NewMat()
 	gocv.Remap(src.mat, &dst, &mapX, &mapY, gocv.InterpolationLinear, gocv.BorderReplicate, color.RGBA{})
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // fillConvexPolyMask is unused directly by callers (kept for reference parity with

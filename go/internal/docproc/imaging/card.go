@@ -32,7 +32,7 @@ func WarpByHomographyFill(src Image, H [3][3]float64, width, height int, fill [3
 	gocv.WarpPerspectiveWithParams(src.mat, &dst, m, image.Pt(width, height),
 		gocv.InterpolationLinear, gocv.BorderConstant,
 		color.RGBA{B: fill[0], G: fill[1], R: fill[2], A: 0})
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // PerspectiveTransformF32 is cv2.perspectiveTransform on a float32 point array: the

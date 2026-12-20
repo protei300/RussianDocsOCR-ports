@@ -56,7 +56,7 @@ func GetRectSubPix(src Image, w, h int, cx, cy float64) (Image, error) {
 		_ = dst.Close()
 		return Image{}, fmt.Errorf("imaging: getRectSubPix failed (%d)", int(rc))
 	}
-	return Image{mat: dst}, nil
+	return trackMat(dst), nil
 }
 
 // RotatedIntersectionArea is cv2.contourArea(cv2.rotatedRectangleIntersection(a, b)[1]) for two

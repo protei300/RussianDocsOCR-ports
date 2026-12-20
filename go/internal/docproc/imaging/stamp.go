@@ -11,21 +11,21 @@ import (
 func BGRToGray(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.CvtColor(src.mat, &dst, gocv.ColorBGRToGray)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // BGRToRGB flips a 3-channel BGR image to RGB.
 func BGRToRGB(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.CvtColor(src.mat, &dst, gocv.ColorBGRToRGB)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // GrayToRGB expands a single-channel 8-bit greyscale image to 3-channel RGB.
 func GrayToRGB(src Image) Image {
 	dst := gocv.NewMat()
 	gocv.CvtColor(src.mat, &dst, gocv.ColorGrayToRGB)
-	return Image{mat: dst}
+	return trackMat(dst)
 }
 
 // NewBGRFromBytes wraps a row-major h x w x 3 byte buffer as a CV_8UC3 image (a copy).
@@ -34,7 +34,7 @@ func NewBGRFromBytes(data []byte, w, h int) (Image, error) {
 	if err != nil {
 		return Image{}, fmt.Errorf("imaging: NewBGRFromBytes: %w", err)
 	}
-	return Image{mat: m}, nil
+	return trackMat(m), nil
 }
 
 // MinMaxGray returns the minimum and maximum intensity of a single-channel image.

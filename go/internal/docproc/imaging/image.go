@@ -27,22 +27,59 @@ package imaging
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"gocv.io/x/gocv"
 
 	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/tensor"
 )
 
+var (
+	liveImages       atomic.Int64
+	doubleCloseCount atomic.Int64
+)
+
+type matTracker struct {
+	closed atomic.Bool
+}
+
+// LiveImages returns the number of currently live tracked Image handles.
+func LiveImages() int64 {
+	return liveImages.Load()
+}
+
+// DoubleCloseCount returns how many times Close was called on an already-closed
+// tracked Image.
+func DoubleCloseCount() int64 {
+	return doubleCloseCount.Load()
+}
+
+// ResetResourceStats zeroes LiveImages and DoubleCloseCount counters.
+// Intended for isolated leak/double-close regression tests.
+func ResetResourceStats() {
+	liveImages.Store(0)
+	doubleCloseCount.Store(0)
+}
+
+func trackMat(m gocv.Mat) Image {
+	if m.Ptr() == nil {
+		return Image{mat: m}
+	}
+	liveImages.Add(1)
+	return Image{mat: m, tracker: &matTracker{}}
+}
+
 // Image is an owned, 8-bit, 3-channel image. Channel ORDER IS NOT ENCODED in the
 // type, deliberately: the pipeline works in RGB while the OCR models want BGR, and
 // a type-level distinction would multiply conversions rather than prevent mistakes.
 // Order is documented per function instead, exactly as the Python code does.
 type Image struct {
-	mat gocv.Mat
+	mat     gocv.Mat
+	tracker *matTracker
 }
 
 // Wrap takes ownership of a Mat. The caller must not Close it afterwards.
-func Wrap(m gocv.Mat) Image { return Image{mat: m} }
+func Wrap(m gocv.Mat) Image { return trackMat(m) }
 
 // NewFilled makes an h x w RGB image of one colour.
 //
@@ -53,14 +90,14 @@ func NewFilled(h, w int, r, g, b uint8) Image {
 	mat := gocv.NewMatWithSizeFromScalar(
 		gocv.NewScalar(float64(r), float64(g), float64(b), 0),
 		h, w, gocv.MatTypeCV8UC3)
-	return Image{mat: mat}
+	return trackMat(mat)
 }
 
 // NewGrayFilled makes an h x w single-channel (CV_8U) image of one value - the "all
 // valid" mask the profile-tilt angle search rotates alongside the ink mask.
 func NewGrayFilled(h, w int, val uint8) Image {
 	mat := gocv.NewMatWithSizeFromScalar(gocv.NewScalar(float64(val), 0, 0, 0), h, w, gocv.MatTypeCV8U)
-	return Image{mat: mat}
+	return trackMat(mat)
 }
 
 // NewGrayFromBytes wraps a row-major h x w byte buffer as a CV_8U image (a copy).
@@ -69,7 +106,7 @@ func NewGrayFromBytes(data []byte, w, h int) (Image, error) {
 	if err != nil {
 		return Image{}, fmt.Errorf("imaging: NewGrayFromBytes: %w", err)
 	}
-	return Image{mat: m}, nil
+	return trackMat(m), nil
 }
 
 // NewFloat32FromBytes wraps a row-major h x w float32 grid as a CV_32F image (a copy) -
@@ -80,7 +117,7 @@ func NewFloat32FromBytes(data []float32, w, h int) (Image, error) {
 	if err != nil {
 		return Image{}, fmt.Errorf("imaging: NewFloat32FromBytes: %w", err)
 	}
-	return Image{mat: m}, nil
+	return trackMat(m), nil
 }
 
 // Float32Data reads a CV_32F image back into a row-major float32 slice.
@@ -96,7 +133,21 @@ func Float32Data(img Image) ([]float32, error) {
 func (i Image) Mat() gocv.Mat { return i.mat }
 
 // Close releases the underlying Mat. Safe to call on a zero Image.
+// Calling Close more than once on a tracked Image (including via a value copy)
+// increments DoubleCloseCount and avoids decrementing LiveImages twice or
+// double-closing the underlying gocv.Mat.
 func (i Image) Close() error {
+	if i.tracker != nil {
+		if !i.tracker.closed.CompareAndSwap(false, true) {
+			doubleCloseCount.Add(1)
+			return nil
+		}
+		liveImages.Add(-1)
+		if i.mat.Ptr() == nil {
+			return nil
+		}
+		return i.mat.Close()
+	}
 	if i.mat.Empty() && i.mat.Ptr() == nil {
 		return nil
 	}
@@ -109,7 +160,7 @@ func (i Image) Height() int   { return i.mat.Rows() }
 func (i Image) Channels() int { return i.mat.Channels() }
 
 // Clone returns an independently owned copy.
-func (i Image) Clone() Image { return Image{mat: i.mat.Clone()} }
+func (i Image) Clone() Image { return trackMat(i.mat.Clone()) }
 
 // Bytes returns the pixel buffer in row-major HxWxC order, which is the same layout
 // numpy uses — so it can be handed straight to the .npy writer.

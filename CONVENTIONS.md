@@ -302,3 +302,23 @@ conformance still dies in production after 500 documents.
 Mandate an `Image` type that owns its `Mat`, and `defer img.Close()` / `using` /
 `use {}` at **every** allocation site. Add a leak test per port: process one sample
 200 times and assert RSS is flat.
+
+---
+
+## 10. Mandatory Testing Rules (Ports & Android)
+
+1. Every test defends a concrete, observable production behavior.
+2. For a bugfix, demonstrate RED before the fix and GREEN after on the same input.
+3. For a new feature, verify with a plausible fault mutation (preserving return type while breaking the requirement).
+4. Failing due to an unrelated exception, import, or missing config does not prove sensitivity.
+5. Call the real production entrypoint; never substitute a mock of the object under test.
+6. Never test language built-ins or hand-written local copies of production formulas.
+7. Before asserting over elements of a collection or glob, prove the collection is non-empty.
+8. Every heuristic fix carries both a positive case and a negative control.
+9. Decoding/format fixes must run real problematic inputs (RGBA, grayscale, EXIF, corrupt bytes) through the real decoder.
+10. Shared numeric primitives must validate against shared cross-language JSON contracts (`base/contracts/*.json`), not hand-computed constants.
+11. Assert semantic output content — type, non-null, length, or `doesNotThrow` alone is insufficient.
+12. Never weaken thresholds, delete protections, or regenerate baselines/goldens without explicit approval.
+13. Never hide mandatory checks behind `skip`, `xfail`, warnings, or empty fixtures.
+14. Never commit real documents, PII, or PII-bearing crops to git or public CI.
+15. Report the tested defect, sensitivity evidence, and any remaining unverified conditions (e.g., physical arm64 hardware).
