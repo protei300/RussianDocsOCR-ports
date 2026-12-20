@@ -162,11 +162,43 @@ class CameraCaptureController {
 private class CameraXActivePadHardware(
     private val camera: Camera,
 ) : ActivePadHardware {
+    @Volatile
+    private var lockedExpNs: Long? = null
+    @Volatile
+    private var lockedIso: Int? = null
+    @Volatile
+    private var torchRequested: Boolean = false
+
     override val hasFlashUnit: Boolean
         get() = camera.cameraInfo.hasFlashUnit()
 
+    private fun applyManualOptions(): Boolean {
+        val exp = lockedExpNs ?: return false
+        val iso = lockedIso ?: return false
+        return runCatching {
+            val c2 = Camera2CameraControl.from(camera.cameraControl)
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
+                .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                .setCaptureRequestOption(
+                    CaptureRequest.FLASH_MODE,
+                    if (torchRequested) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
+                )
+                .build()
+            c2.setCaptureRequestOptions(opts)
+            true
+        }.getOrDefault(false)
+    }
+
     override fun setTorch(enabled: Boolean) {
-        camera.cameraControl.enableTorch(enabled)
+        torchRequested = enabled
+        if (lockedExpNs != null && lockedIso != null) {
+            // Under CONTROL_AE_MODE_OFF, Camera2 drives LED exclusively via CaptureRequest.FLASH_MODE
+            applyManualOptions()
+        } else {
+            camera.cameraControl.enableTorch(enabled)
+        }
     }
 
     override fun setAeLock(locked: Boolean) {
@@ -184,21 +216,20 @@ private class CameraXActivePadHardware(
     }
 
     override fun lockManualExposure(exposureTimeNs: Long, iso: Int): Boolean {
-        return runCatching {
-            val c2 = Camera2CameraControl.from(camera.cameraControl)
-            val opts = CaptureRequestOptions.Builder()
-                .setCaptureRequestOption(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
-                .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureTimeNs)
-                .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                .build()
-            c2.setCaptureRequestOptions(opts)
-            true
-        }.getOrDefault(false)
+        lockedExpNs = exposureTimeNs
+        lockedIso = iso
+        return applyManualOptions()
     }
 
     override fun clearExposureOverride() {
+        lockedExpNs = null
+        lockedIso = null
+        torchRequested = false
         runCatching {
             Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
+        }
+        runCatching {
+            camera.cameraControl.enableTorch(false)
         }
     }
 }

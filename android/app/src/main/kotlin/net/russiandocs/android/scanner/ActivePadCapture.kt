@@ -374,15 +374,15 @@ class ActivePadStateMachine(
             val n2 = fOn2.windowMean[i]
             val o3 = fOff3.windowMean[i]
 
-            if (hasGainMeta) {
+            if (gOff1 != null && gOff2 != null && gOn1 != null && gOn2 != null && gOff3 != null) {
                 // Normalize to OFF1 exposure gain so OEM AE shifts during torch do not corrupt stability
-                val o2Norm = o2 * (gOff1!! / gOff2!!)
-                val n2Norm = n2 * (gOn1!! / gOn2!!)
+                val o2Norm = o2 * (gOff1 / gOff2)
+                val n2Norm = n2 * (gOn1 / gOn2)
                 offDiffs += abs(o2Norm - o1)
                 onDiffs += abs(n2Norm - n1)
                 val radOff = 0.5 * (o1 / gOff1 + o2 / gOff2)
                 val radOn = 0.5 * (n1 / gOn1 + n2 / gOn2)
-                val radOff3 = o3 / gOff3!!
+                val radOff3 = o3 / gOff3
                 if (radOff > 1e-6) {
                     radRatios += (radOn / radOff)
                     recRadRatios += (radOff3 / (o1 / gOff1).coerceAtLeast(1e-6))
@@ -407,8 +407,8 @@ class ActivePadStateMachine(
 
         val radRatio = if (hasGainMeta && radRatios.isNotEmpty()) median(radRatios) else null
         val recRadRatio = if (hasGainMeta && recRadRatios.isNotEmpty()) median(recRadRatios) else null
-        val gainRatio = if (hasGainMeta) {
-            (0.5 * (gOn1!! + gOn2!!)) / (0.5 * (gOff1!! + gOff2!!))
+        val gainRatio = if (gOff1 != null && gOff2 != null && gOn1 != null && gOn2 != null) {
+            (0.5 * (gOn1 + gOn2)) / (0.5 * (gOff1 + gOff2))
         } else {
             null
         }
