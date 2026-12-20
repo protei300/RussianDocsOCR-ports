@@ -136,8 +136,8 @@ val syncConformanceTestAssets by tasks.registering(Sync::class) {
 
 // Release builds package only arm64-v8a; debug/test builds also include x86_64 for local Android 15 emulator.
 val abiMode = (findProperty("rdocsAbis") as String?) ?: "both"
-val appVersionCode = (findProperty("rdocsVersionCode") as String?)?.toIntOrNull() ?: 4
-val appVersionName = (findProperty("rdocsVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.3.1"
+val appVersionCode = (findProperty("rdocsVersionCode") as String?)?.toIntOrNull() ?: 5
+val appVersionName = (findProperty("rdocsVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.4.0"
 
 val releaseStoreFilePath = (findProperty("rdocsSigningStoreFile") as String?)
     ?: System.getenv("RDOCS_SIGNING_STORE_FILE")
