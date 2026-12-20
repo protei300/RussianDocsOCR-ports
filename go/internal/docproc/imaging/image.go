@@ -148,7 +148,7 @@ func (i Image) Close() error {
 		}
 		return i.mat.Close()
 	}
-	if i.mat.Empty() && i.mat.Ptr() == nil {
+	if i.mat.Ptr() == nil {
 		return nil
 	}
 	return i.mat.Close()
