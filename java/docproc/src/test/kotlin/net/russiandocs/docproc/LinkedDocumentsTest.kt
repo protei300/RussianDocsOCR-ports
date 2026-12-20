@@ -82,7 +82,7 @@ class LinkedDocumentsTest {
             "Issue_organisation_code" to "770-099",
             "Last_name_ru" to "ДОЛЖЕН_БЫТЬ_ИГНОРИРОВАН",
         )
-        val regCheck = FieldVerdict(status = FieldChecks.VERIFIED, checks = emptyList())
+        val regCheck = FieldVerdict(status = FieldChecks.VERIFIED, checks = emptyList(), notes = emptyList())
 
         val forward = LinkedDocuments.mergeMaps(
             primaryDocType = "INTPASSPORT_2011",
