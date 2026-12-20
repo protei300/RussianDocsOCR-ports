@@ -181,6 +181,9 @@ android {
 
     buildTypes {
         debug {
+            applicationIdSuffix = ".debug"
+            versionNameSuffix = "-dev"
+            manifestPlaceholders["appLabel"] = "RussianDocs Dev"
             ndk {
                 if (abiMode == "arm64") {
                     abiFilters += listOf("arm64-v8a")
@@ -190,6 +193,7 @@ android {
             }
         }
         release {
+            manifestPlaceholders["appLabel"] = "RussianDocs Сканер"
             isMinifyEnabled = true
             isShrinkResources = false
             proguardFiles(
