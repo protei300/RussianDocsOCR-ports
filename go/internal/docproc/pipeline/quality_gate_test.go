@@ -101,6 +101,12 @@ func TestDefaultQualityGateThresholds(t *testing.T) {
 	if thr.QnFieldGlareWarn != 0.48 || thr.FieldClip248Warn != 0.25 || thr.FieldClipWhitePaperMedianGuard != 215.0 {
 		t.Fatalf("unexpected field glare thresholds: %+v", thr)
 	}
+	if thr.SpecularSpotMinGray != 235.0 || thr.SpecularSpotMedianDelta != 35.0 ||
+		thr.SpecularSpotFracWarn != 0.003 || thr.SpecularSpotDiffWarn != 45.0 ||
+		thr.SpecularSpotQnWarn != 0.45 || thr.MissingFieldSpotFracWarn != 0.002 ||
+		thr.MissingFieldSpotDiffWarn != 30.0 || thr.MissingFieldInnerQnWarn != 0.45 {
+		t.Fatalf("unexpected specular spot thresholds: %+v", thr)
+	}
 	if thr.DocConfReject != 0.35 || thr.DocConfWarn != 0.75 {
 		t.Fatalf("unexpected DocConf thresholds: %+v", thr)
 	}
@@ -478,24 +484,32 @@ func makeUniformGrayWithSpot(t *testing.T, w, h int, bg byte, x1, y1, x2, y2 int
 	return img
 }
 
-func assertGlaredFields(t *testing.T, gate *QualityGateResult, want []string) {
+func assertStringSliceMetric(t *testing.T, gate *QualityGateResult, key string, want []string) {
 	t.Helper()
-	raw, ok := gate.Metrics["glared_fields"]
+	raw, ok := gate.Metrics[key]
 	if !ok {
-		t.Fatalf("glared_fields missing from metrics: %+v", gate.Metrics)
+		t.Fatalf("%s missing from metrics: %+v", key, gate.Metrics)
 	}
 	got, ok := raw.([]string)
 	if !ok {
-		t.Fatalf("glared_fields has unexpected type %T: %v", raw, raw)
+		t.Fatalf("%s has unexpected type %T: %v", key, raw, raw)
+	}
+	if got == nil {
+		t.Fatalf("%s must be non-nil []string", key)
 	}
 	if len(got) != len(want) {
-		t.Fatalf("glared_fields = %v, want %v", got, want)
+		t.Fatalf("%s = %v, want %v", key, got, want)
 	}
 	for i := range want {
 		if got[i] != want[i] {
-			t.Fatalf("glared_fields = %v, want %v", got, want)
+			t.Fatalf("%s = %v, want %v", key, got, want)
 		}
 	}
+}
+
+func assertGlaredFields(t *testing.T, gate *QualityGateResult, want []string) {
+	t.Helper()
+	assertStringSliceMetric(t, gate, "glared_fields", want)
 }
 
 func TestApplyFieldGlareCheck(t *testing.T) {
@@ -514,7 +528,7 @@ func TestApplyFieldGlareCheck(t *testing.T) {
 	boxes1 := []postprocess.Box{
 		{X1: 100, Y1: 100, X2: 200, Y2: 140, Conf: 0.95, Cls: 0, Label: "Last_name_ru"},
 	}
-	ApplyFieldGlareCheck(gate1, spotImg, boxes1, nil, thr)
+	ApplyFieldGlareCheck(gate1, spotImg, boxes1, nil, "", thr)
 	if gate1.Status != "warn" {
 		t.Fatalf("pos1: status = %q, want warn", gate1.Status)
 	}
@@ -539,7 +553,7 @@ func TestApplyFieldGlareCheck(t *testing.T) {
 	boxes2 := []postprocess.Box{
 		{X1: 100, Y1: 100, X2: 200, Y2: 140, Conf: 0.95, Cls: 1, Label: "Face"},
 	}
-	ApplyFieldGlareCheck(gate2, spotImg, boxes2, nil, thr)
+	ApplyFieldGlareCheck(gate2, spotImg, boxes2, nil, "", thr)
 	if gate2.Status != "pass" {
 		t.Fatalf("neg1: status = %q, want pass", gate2.Status)
 	}
@@ -557,7 +571,7 @@ func TestApplyFieldGlareCheck(t *testing.T) {
 		Reasons: []QualityGateReason{},
 		Metrics: map[string]any{"photo_median": 230.0},
 	}
-	ApplyFieldGlareCheck(gate3, whiteImg, boxes1, nil, thr)
+	ApplyFieldGlareCheck(gate3, whiteImg, boxes1, nil, "", thr)
 	if gate3.Status != "pass" {
 		t.Fatalf("neg2: status = %q, want pass", gate3.Status)
 	}
@@ -577,7 +591,7 @@ func TestApplyFieldGlareCheck(t *testing.T) {
 		Reasons: []QualityGateReason{},
 		Metrics: map[string]any{"photo_median": 230.0},
 	}
-	ApplyFieldGlareCheck(gate4, whiteImg, boxes1, glareMap, thr)
+	ApplyFieldGlareCheck(gate4, whiteImg, boxes1, glareMap, "", thr)
 	if gate4.Status != "warn" {
 		t.Fatalf("pos2: status = %q, want warn", gate4.Status)
 	}
@@ -587,5 +601,137 @@ func TestApplyFieldGlareCheck(t *testing.T) {
 	}
 	if qnMax, ok := gate4.Metrics["field_glare_max"].(float64); !ok || qnMax != 0.62 {
 		t.Fatalf("pos2: field_glare_max = %v, want 0.62", gate4.Metrics["field_glare_max"])
+	}
+}
+
+func TestFieldErasingGlareCatchesMissingSurnameAndSpecularHotspot(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	const w, h = 1000, 700
+	const g = modules.QualityNetGridSize
+
+	faceBox := postprocess.Box{X1: 40, Y1: 120, X2: 240, Y2: 380, Conf: 0.99, Cls: 0, Label: "Face"}
+	otherFields := []postprocess.Box{
+		faceBox,
+		{X1: 420, Y1: 330, X2: 640, Y2: 375, Conf: 0.96, Cls: 2, Label: "First_name_ru"},
+		{X1: 420, Y1: 410, X2: 620, Y2: 450, Conf: 0.95, Cls: 3, Label: "Birth_date"},
+		{X1: 860, Y1: 140, X2: 910, Y2: 460, Conf: 0.97, Cls: 4, Label: "Licence_number"},
+	}
+	allFields := append(append([]postprocess.Box{}, otherFields...), postprocess.Box{
+		X1: 420, Y1: 260, X2: 660, Y2: 310, Conf: 0.96, Cls: 1, Label: "Last_name_ru",
+	})
+
+	lowGmap := make([]float32, g*g)
+	for i := range lowGmap {
+		lowGmap[i] = 0.15
+	}
+
+	// Positive 1: HDR-compressed glare (240, NOT 255) erases Last_name_ru -> box is missing.
+	// Spot [440..620) x [255..310) = 9900 px = 1.414% of 700k doc, diff = 240 - 175 = 65.
+	wipedImg := makeUniformGrayWithSpot(t, w, h, 175, 440, 255, 620, 310, 240)
+	defer wipedImg.Close()
+	gateWiped := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 175.0},
+	}
+	ApplyFieldGlareCheck(gateWiped, wipedImg, otherFields, lowGmap, "INTPASSPORT_2011", thr)
+	if gateWiped.Status != "warn" {
+		t.Fatalf("pos1(wiped): status = %q, want warn", gateWiped.Status)
+	}
+	if r, ok := reasonByCode(gateWiped, "glare"); !ok || r.Severity != "warn" {
+		t.Fatalf("pos1(wiped): expected glare warn reason, got %+v", gateWiped.Reasons)
+	}
+	assertGlaredFields(t, gateWiped, []string{})
+	assertStringSliceMetric(t, gateWiped, "glare_missing_fields", []string{"Last_name_ru"})
+	if frac, ok := gateWiped.Metrics["specular_spot_frac"].(float64); !ok || frac < 0.01 {
+		t.Fatalf("pos1(wiped): specular_spot_frac = %v, want >= 0.01", gateWiped.Metrics["specular_spot_frac"])
+	}
+	if diff, ok := gateWiped.Metrics["specular_spot_diff"].(float64); !ok || diff < 60.0 {
+		t.Fatalf("pos1(wiped): specular_spot_diff = %v, want >= 60.0", gateWiped.Metrics["specular_spot_diff"])
+	}
+
+	// Positive 2: Strong hotspot confirmed by QualityNet (>= 0.45) warns even when all fields exist
+	// (and also works when len(boxes) == 0).
+	hotGmap := append([]float32{}, lowGmap...)
+	for gy := 8; gy < 11; gy++ {
+		for gx := 14; gx < 20; gx++ {
+			hotGmap[gy*g+gx] = 0.60
+		}
+	}
+	gateSpot := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 175.0},
+	}
+	ApplyFieldGlareCheck(gateSpot, wipedImg, allFields, hotGmap, "INTPASSPORT_2011", thr)
+	if gateSpot.Status != "warn" {
+		t.Fatalf("pos2(spot): status = %q, want warn", gateSpot.Status)
+	}
+	if r, ok := reasonByCode(gateSpot, "glare"); !ok || r.Severity != "warn" {
+		t.Fatalf("pos2(spot): expected glare warn reason, got %+v", gateSpot.Reasons)
+	}
+	if qn, ok := gateSpot.Metrics["specular_spot_qn"].(float64); !ok || qn < 0.55 {
+		t.Fatalf("pos2(spot): specular_spot_qn = %v, want >= 0.55", gateSpot.Metrics["specular_spot_qn"])
+	}
+
+	// Verify strong hotspot also triggers with zero boxes (no early return on len(boxes) == 0).
+	gateEmptyBoxes := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 175.0},
+	}
+	ApplyFieldGlareCheck(gateEmptyBoxes, wipedImg, nil, hotGmap, "", thr)
+	if gateEmptyBoxes.Status != "warn" {
+		t.Fatalf("pos2(emptyBoxes): status = %q, want warn", gateEmptyBoxes.Status)
+	}
+	if r, ok := reasonByCode(gateEmptyBoxes, "glare"); !ok || r.Severity != "warn" || r.Threshold != thr.SpecularSpotQnWarn {
+		t.Fatalf("pos2(emptyBoxes): unexpected glare reason: %+v", gateEmptyBoxes.Reasons)
+	}
+
+	// Negative 1: Missing Last_name_ru WITHOUT glare (no spot, low inner glare_map) stays pass.
+	baseImg := makeUniformGrayWithSpot(t, w, h, 175, 0, 0, 0, 0, 175)
+	defer baseImg.Close()
+	gateNoGlare := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 175.0},
+	}
+	ApplyFieldGlareCheck(gateNoGlare, baseImg, otherFields, lowGmap, "INTPASSPORT_2011", thr)
+	if gateNoGlare.Status != "pass" {
+		t.Fatalf("neg1(noGlare): status = %q, want pass", gateNoGlare.Status)
+	}
+	assertStringSliceMetric(t, gateNoGlare, "glare_missing_fields", []string{})
+	if _, ok := reasonByCode(gateNoGlare, "glare"); ok {
+		t.Fatalf("neg1(noGlare): unexpected glare reason: %+v", gateNoGlare.Reasons)
+	}
+
+	// Negative 2: Bright spot + QualityNet peak inside Face + all required fields present stays pass.
+	faceGlareImg := makeUniformGrayWithSpot(t, w, h, 175, 80, 150, 190, 260, 255)
+	defer faceGlareImg.Close()
+	faceGmap := append([]float32{}, lowGmap...)
+	for gy := 5; gy < 8; gy++ {
+		for gx := 2; gx < 6; gx++ {
+			faceGmap[gy*g+gx] = 0.70 // inside Face (x=40..240, y=120..380)
+		}
+	}
+	gateFace := &QualityGateResult{
+		Status:  "pass",
+		Mode:    QualityGateModeWarn,
+		Reasons: []QualityGateReason{},
+		Metrics: map[string]any{"photo_median": 175.0},
+	}
+	ApplyFieldGlareCheck(gateFace, faceGlareImg, allFields, faceGmap, "INTPASSPORT_2011", thr)
+	if gateFace.Status != "pass" {
+		t.Fatalf("neg2(face): status = %q, want pass", gateFace.Status)
+	}
+	if frac, ok := gateFace.Metrics["specular_spot_frac"].(float64); !ok || frac != 0.0 {
+		t.Fatalf("neg2(face): specular_spot_frac = %v, want 0.0", gateFace.Metrics["specular_spot_frac"])
+	}
+	if innerMax, ok := gateFace.Metrics["inner_glare_max"].(float64); !ok || innerMax > 0.2 {
+		t.Fatalf("neg2(face): inner_glare_max = %v, want <= 0.2", gateFace.Metrics["inner_glare_max"])
 	}
 }

@@ -976,8 +976,8 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 		defer zeroFields(fields)
 	}
 	out.Boxes = boxesOf(fields)
-	if qgMode != QualityGateModeOff && out.QualityGate != nil && len(out.Boxes) > 0 {
-		ApplyFieldGlareCheck(out.QualityGate, deskewed, out.Boxes, qnGlareMap, DefaultQualityGateThresholds())
+	if qgMode != QualityGateModeOff && out.QualityGate != nil {
+		ApplyFieldGlareCheck(out.QualityGate, deskewed, out.Boxes, qnGlareMap, meta.DocType, DefaultQualityGateThresholds())
 	}
 
 	if err := sink.Emit("fields.bbox", BoxesPayload(out.Boxes)); err != nil {

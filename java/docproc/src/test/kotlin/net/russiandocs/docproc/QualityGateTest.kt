@@ -30,8 +30,8 @@ class QualityGateTest {
         NativeLibraries.load()
     }
 
-    private fun makeHighContrastDoc(width: Int = 800, height: Int = 600): Image {
-        val mat = Mat(height, width, CvType.CV_8UC3, Scalar(220.0, 220.0, 220.0))
+    private fun makeHighContrastDoc(width: Int = 800, height: Int = 600, bg: Double = 220.0): Image {
+        val mat = Mat(height, width, CvType.CV_8UC3, Scalar(bg, bg, bg))
         for (y in 40 until height - 40 step 40) {
             Imgproc.putText(
                 mat,
@@ -248,12 +248,11 @@ class QualityGateTest {
     @Test
     fun fieldAwareGlareCatchesLocalizedSurnameGlareWithNegativeControls() {
         // 1. Positive control: localized white specular spot (255) covering Last_name_ru
-        val mat = Mat(600, 800, CvType.CV_8UC3, Scalar(155.0, 155.0, 155.0))
-        val spot = mat.submat(180, 230, 320, 480)
-        spot.setTo(Scalar(255.0, 255.0, 255.0))
-        spot.release()
+        makeHighContrastDoc(800, 600, bg = 175.0).use { doc ->
+            val spot = doc.mat.submat(180, 230, 320, 480)
+            spot.setTo(Scalar(255.0, 255.0, 255.0))
+            spot.release()
 
-        Image.wrap(mat).use { doc ->
             val cleanQn = QualityNetResult(
                 valid = true,
                 blurRisk = 0.04,
@@ -268,7 +267,7 @@ class QualityGateTest {
                 conf = 0.95; cls = 0; label = "Last_name_ru"
             }
             val faceBox = net.russiandocs.docproc.postprocess.Box().apply {
-                x1 = 330.0; y1 = 185.0; x2 = 470.0; y2 = 225.0
+                x1 = 320.0; y1 = 180.0; x2 = 480.0; y2 = 230.0
                 conf = 0.95; cls = 1; label = "Face"
             }
 
@@ -311,11 +310,11 @@ class QualityGateTest {
         }
 
         // 3. Negative control: clean white-paper scan (photo_median >= 215) must NOT clip-warn
-        val whiteMat = Mat(600, 800, CvType.CV_8UC3, Scalar(232.0, 232.0, 232.0))
-        val wPatch = whiteMat.submat(185, 225, 330, 470)
-        wPatch.setTo(Scalar(250.0, 250.0, 250.0))
-        wPatch.release()
-        Image.wrap(whiteMat).use { whiteDoc ->
+        makeHighContrastDoc(800, 600, bg = 238.0).use { whiteDoc ->
+            val wPatch = whiteDoc.mat.submat(185, 225, 330, 470)
+            wPatch.setTo(Scalar(250.0, 250.0, 250.0))
+            wPatch.release()
+
             val surnameBox = net.russiandocs.docproc.postprocess.Box().apply {
                 x1 = 330.0; y1 = 185.0; x2 = 470.0; y2 = 225.0
                 conf = 0.95; cls = 0; label = "Last_name_ru"
@@ -336,6 +335,7 @@ class QualityGateTest {
                 qualityNet = cleanQn,
                 mode = "warn",
             )
+            assertEquals("pass", baseWhite.status)
             val updatedWhite = QualityGate.applyFieldGlareCheck(
                 gate = baseWhite,
                 docImg = whiteDoc,
@@ -365,6 +365,91 @@ class QualityGateTest {
             assertEquals("warn", updatedHot.status)
             assertEquals(listOf("Last_name_ru"), updatedHot.metrics["glared_fields"])
             assertTrue((updatedHot.metrics["field_glare_max"] as Double) >= 0.60)
+        }
+    }
+
+    @Test
+    fun fieldErasingGlareCatchesMissingSurnameAndSpecularHotspot() {
+        val faceBox = net.russiandocs.docproc.postprocess.Box().apply {
+            x1 = 40.0; y1 = 100.0; x2 = 200.0; y2 = 320.0; conf = 0.99; cls = 0; label = "Face"
+        }
+        val otherFields = listOf(
+            faceBox,
+            net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 330.0; y1 = 260.0; x2 = 500.0; y2 = 300.0; conf = 0.96; cls = 2; label = "First_name_ru"
+            },
+            net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 330.0; y1 = 330.0; x2 = 490.0; y2 = 365.0; conf = 0.95; cls = 3; label = "Birth_date"
+            },
+            net.russiandocs.docproc.postprocess.Box().apply {
+                x1 = 680.0; y1 = 120.0; x2 = 730.0; y2 = 400.0; conf = 0.97; cls = 4; label = "Licence_number"
+            },
+        )
+        val allFields = otherFields + net.russiandocs.docproc.postprocess.Box().apply {
+            x1 = 330.0; y1 = 185.0; x2 = 510.0; y2 = 225.0; conf = 0.96; cls = 1; label = "Last_name_ru"
+        }
+        val lowMap = FloatArray(32 * 32) { 0.15f }
+        val cleanQn = QualityNetResult(
+            valid = true, blurRisk = 0.01, blurP90 = 0.04,
+            glareRisk = 0.02, glareMax = 0.28, infoCells = 250, glareMap = lowMap,
+        )
+
+        // Positive 1: HDR-compressed glare (240) wipes Last_name_ru so TextFieldsDetector drops the box
+        makeHighContrastDoc(800, 600, bg = 175.0).use { wiped ->
+            val spot = wiped.mat.submat(180, 230, 330, 500)
+            spot.setTo(Scalar(240.0, 240.0, 240.0))
+            spot.release()
+
+            val base = QualityGate.evaluate(
+                docImg = wiped, frameShape = 600 to 800, docConf = 0.98, qualityNet = cleanQn, mode = "warn",
+            )
+            assertEquals("pass", base.status)
+            val updated = QualityGate.applyFieldGlareCheck(
+                gate = base, docImg = wiped, boxes = otherFields, glareMap = lowMap, docType = "INTPASSPORT_2011",
+            )
+            assertEquals("warn", updated.status)
+            assertTrue(updated.reasons.any { it.code == "glare" && it.severity == "warn" })
+            assertEquals(emptyList<String>(), updated.metrics["glared_fields"])
+            assertEquals(listOf("Last_name_ru"), updated.metrics["glare_missing_fields"])
+            assertTrue((updated.metrics["specular_spot_frac"] as Double) >= 0.01)
+
+            // Positive 2: Strong hotspot confirmed by QualityNet (>= 0.45) warns even when all fields exist
+            val hotMap = lowMap.copyOf()
+            hotMap[8 * 32 + 16] = 0.62f
+            val updatedSpot = QualityGate.applyFieldGlareCheck(
+                gate = base, docImg = wiped, boxes = allFields, glareMap = hotMap, docType = "INTPASSPORT_2011",
+            )
+            assertEquals("warn", updatedSpot.status)
+            assertTrue((updatedSpot.metrics["specular_spot_qn"] as Double) >= 0.55)
+        }
+
+        // Negative 1: Missing Last_name_ru WITHOUT glare stays pass
+        makeHighContrastDoc(800, 600, bg = 175.0).use { clean ->
+            val base = QualityGate.evaluate(
+                docImg = clean, frameShape = 600 to 800, docConf = 0.98, qualityNet = cleanQn, mode = "warn",
+            )
+            val updated = QualityGate.applyFieldGlareCheck(
+                gate = base, docImg = clean, boxes = otherFields, glareMap = lowMap, docType = "INTPASSPORT_2011",
+            )
+            assertEquals("pass", updated.status)
+            assertEquals(emptyList<String>(), updated.metrics["glare_missing_fields"])
+        }
+
+        // Negative 2: Bright spot + QN peak inside Face + all required fields present stays pass
+        makeHighContrastDoc(800, 600, bg = 175.0).use { faceDoc ->
+            val spot = faceDoc.mat.submat(130, 260, 60, 180)
+            spot.setTo(Scalar(255.0, 255.0, 255.0))
+            spot.release()
+            val faceMap = lowMap.copyOf()
+            faceMap[7 * 32 + 5] = 0.70f // inside Face (40..200, 100..320)
+            val base = QualityGate.evaluate(
+                docImg = faceDoc, frameShape = 600 to 800, docConf = 0.98, qualityNet = cleanQn, mode = "warn",
+            )
+            val updated = QualityGate.applyFieldGlareCheck(
+                gate = base, docImg = faceDoc, boxes = allFields, glareMap = faceMap, docType = "INTPASSPORT_2011",
+            )
+            assertEquals("pass", updated.status)
+            assertEquals(0.0, updated.metrics["specular_spot_frac"] as Double, 1e-6)
         }
     }
 

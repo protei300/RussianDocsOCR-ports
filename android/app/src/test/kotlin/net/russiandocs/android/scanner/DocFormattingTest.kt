@@ -101,6 +101,33 @@ class DocFormattingTest {
             listOf(QualityChipData("Блик: Фамилия, Имя +1", ok = false)),
             DocFormatting.buildQualityChips(multiFieldGate),
         )
+
+        val missingFieldGate = QualityGateResult(
+            status = "warn",
+            mode = "warn",
+            stopped = false,
+            reasons = listOf(QualityGateReason("glare", "warn", 0.014, 0.002)),
+            metrics = mapOf(
+                "qn_blur_risk" to 0.00,
+                "qn_glare_risk" to 0.02,
+                "qn_glare_max" to 0.31,
+                "field_glare_max" to 0.28,
+                "field_clip248_max" to 0.00,
+                "specular_spot_frac" to 0.014,
+                "specular_spot_diff" to 62.0,
+                "photo_median" to 176.0,
+                "glared_fields" to emptyList<String>(),
+                "glare_missing_fields" to listOf("Last_name_ru"),
+            ),
+        )
+        assertEquals(
+            listOf(QualityChipData("Блик: Фамилия", ok = false)),
+            DocFormatting.buildQualityChips(missingFieldGate),
+        )
+        assertEquals(
+            "QualityGate=warn · blur=0.00 · glare=0.02(max 0.31) · fGlare=0.28 · fClip=0.00 · spot=1.40%/d62 · med=176 · miss=Фамилия",
+            DocFormatting.formatQualityDiagnostics(missingFieldGate),
+        )
     }
 
     @Test

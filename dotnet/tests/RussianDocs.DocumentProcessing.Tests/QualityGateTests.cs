@@ -472,6 +472,101 @@ public class QualityGateTests
         Assert.That(again!.Reasons.Count(r => r.Code == "glare"), Is.EqualTo(1));
     }
 
+    [Test]
+    public void ApplyFieldGlareCheckCatchesFieldErasingGlareAndSpecularHotspot()
+    {
+        // Real phone bug: intense HDR-compressed glare (240, not 255) wipes Last_name_ru so
+        // TextFieldsDetector drops the box completely.
+        using Image baseDoc = MakeSharpDoc(1000, 700, bg: 175, fg: 30);
+        Box faceBox = FieldBox(40, 120, 240, 380, "Face");
+        Box[] otherFields =
+        [
+            faceBox,
+            FieldBox(420, 330, 640, 375, "First_name_ru"),
+            FieldBox(420, 410, 620, 450, "Birth_date"),
+            FieldBox(860, 140, 910, 460, "Licence_number"),
+        ];
+        Box[] allFields = [.. otherFields, FieldBox(420, 260, 660, 310, "Last_name_ru")];
+        var lowGmap = new float[32 * 32];
+        Array.Fill(lowGmap, 0.15f);
+
+        // Positive 1: HDR-compressed glare (240) erases Last_name_ru -> box is missing.
+        using Image wiped = baseDoc.Clone();
+        Cv2.Rectangle(wiped.Mat, new Rect(440, 255, 180, 55), new Scalar(240, 240, 240), thickness: -1);
+        QualityGateResult gateWiped = QualityGate.Evaluate(
+            wiped, frameShape: (700, 1000), documentBox: [0, 0, 1000, 700], docConf: 0.98, qualityNet: CleanQn());
+        Assert.That(gateWiped.Status, Is.EqualTo("pass"));
+        QualityGateResult? updatedWiped = QualityGate.ApplyFieldGlareCheck(
+            gateWiped, wiped, otherFields, glareMap: lowGmap, docType: "INTPASSPORT_2011");
+        Assert.That(updatedWiped, Is.Not.Null);
+        Assert.That(updatedWiped!.Status, Is.EqualTo("warn"));
+        Assert.That(updatedWiped.Reasons.Single(r => r.Code == "glare").Severity, Is.EqualTo("warn"));
+        Assert.That(updatedWiped.Metrics.GlaredFields, Is.Empty);
+        Assert.That(updatedWiped.Metrics.GlareMissingFields, Is.EqualTo(new[] { "Last_name_ru" }));
+        Assert.That(updatedWiped.Metrics.SpecularSpotFrac, Is.GreaterThanOrEqualTo(0.01));
+        Assert.That(updatedWiped.Metrics.SpecularSpotDiff, Is.GreaterThanOrEqualTo(30.0));
+
+        Dictionary<string, object?> payloadMetrics =
+            updatedWiped.ToPayload()["metrics"] as Dictionary<string, object?> ?? [];
+        Assert.That(payloadMetrics["glare_missing_fields"], Is.EqualTo(new[] { "Last_name_ru" }));
+        Assert.That(payloadMetrics["specular_spot_frac"], Is.EqualTo(updatedWiped.Metrics.SpecularSpotFrac));
+        Assert.That(payloadMetrics["specular_spot_qn"], Is.EqualTo(updatedWiped.Metrics.SpecularSpotQn));
+        Assert.That(payloadMetrics["specular_spot_diff"], Is.EqualTo(updatedWiped.Metrics.SpecularSpotDiff));
+        Assert.That(payloadMetrics["inner_glare_max"], Is.EqualTo(updatedWiped.Metrics.InnerGlareMax));
+
+        // Positive 2: Strong hotspot confirmed by QualityNet (>= 0.45) warns even when all fields exist
+        // (and even when no boxes were detected at all).
+        var hotGmap = (float[])lowGmap.Clone();
+        for (int gy = 8; gy < 11; gy++)
+        {
+            for (int gx = 14; gx < 20; gx++)
+            {
+                hotGmap[gy * 32 + gx] = 0.60f;
+            }
+        }
+        QualityGateResult gateSpot = QualityGate.Evaluate(
+            wiped, frameShape: (700, 1000), documentBox: [0, 0, 1000, 700], docConf: 0.98, qualityNet: CleanQn());
+        QualityGateResult? updatedSpot = QualityGate.ApplyFieldGlareCheck(
+            gateSpot, wiped, allFields, glareMap: hotGmap, docType: "INTPASSPORT_2011");
+        Assert.That(updatedSpot, Is.Not.Null);
+        Assert.That(updatedSpot!.Status, Is.EqualTo("warn"));
+        Assert.That(updatedSpot.Reasons.Single(r => r.Code == "glare").Severity, Is.EqualTo("warn"));
+        Assert.That(updatedSpot.Metrics.SpecularSpotQn, Is.GreaterThanOrEqualTo(0.55));
+
+        QualityGateResult gateEmptyBoxes = QualityGate.Evaluate(
+            wiped, frameShape: (700, 1000), documentBox: [0, 0, 1000, 700], docConf: 0.98, qualityNet: CleanQn());
+        QualityGateResult? updatedEmptyBoxes = QualityGate.ApplyFieldGlareCheck(
+            gateEmptyBoxes, wiped, Array.Empty<Box>(), glareMap: hotGmap, docType: "INTPASSPORT_2011");
+        Assert.That(updatedEmptyBoxes!.Status, Is.EqualTo("warn"));
+        Assert.That(updatedEmptyBoxes.Reasons.Single(r => r.Code == "glare").Severity, Is.EqualTo("warn"));
+
+        // Negative 1: Missing Last_name_ru WITHOUT glare (no spot, low inner glare_map) stays pass.
+        QualityGateResult gateNoGlare = QualityGate.Evaluate(
+            baseDoc, frameShape: (700, 1000), documentBox: [0, 0, 1000, 700], docConf: 0.98, qualityNet: CleanQn());
+        QualityGateResult? updatedNoGlare = QualityGate.ApplyFieldGlareCheck(
+            gateNoGlare, baseDoc, otherFields, glareMap: lowGmap, docType: "INTPASSPORT_2011");
+        Assert.That(updatedNoGlare!.Status, Is.EqualTo("pass"));
+        Assert.That(updatedNoGlare.Metrics.GlareMissingFields, Is.Empty);
+
+        // Negative 2: Bright spot + QualityNet peak inside Face + all required fields present stays pass.
+        using Image faceGlare = baseDoc.Clone();
+        Cv2.Rectangle(faceGlare.Mat, new Rect(80, 150, 110, 110), new Scalar(255, 255, 255), thickness: -1);
+        var faceGmap = (float[])lowGmap.Clone();
+        for (int gy = 5; gy < 8; gy++)
+        {
+            for (int gx = 2; gx < 6; gx++)
+            {
+                faceGmap[gy * 32 + gx] = 0.70f; // inside Face (x=40..240, y=120..380)
+            }
+        }
+        QualityGateResult gateFace = QualityGate.Evaluate(
+            faceGlare, frameShape: (700, 1000), documentBox: [0, 0, 1000, 700], docConf: 0.98, qualityNet: CleanQn());
+        QualityGateResult? updatedFace = QualityGate.ApplyFieldGlareCheck(
+            gateFace, faceGlare, allFields, glareMap: faceGmap, docType: "INTPASSPORT_2011");
+        Assert.That(updatedFace!.Status, Is.EqualTo("pass"));
+        Assert.That(updatedFace.Metrics.SpecularSpotFrac, Is.EqualTo(0.0));
+    }
+
     // ---- Real ONNX smoke test ---------------------------------------------------------------------
 
     [Test]

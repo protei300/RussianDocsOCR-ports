@@ -36,10 +36,18 @@ type QualityGateThresholds struct {
 	QnBlurP90Warn  float64
 	QnGlareWarn    float64
 	QnGlareMaxWarn float64
-	// Localized field-aware glare thresholds (calibrated on samples/ + Passports_Damir)
+	// Localized field-aware & specular-spot glare thresholds (calibrated on samples/ + Passports_Damir)
 	QnFieldGlareWarn               float64
 	FieldClip248Warn               float64
 	FieldClipWhitePaperMedianGuard float64
+	SpecularSpotMinGray            float64
+	SpecularSpotMedianDelta        float64
+	SpecularSpotFracWarn           float64
+	SpecularSpotDiffWarn           float64
+	SpecularSpotQnWarn             float64
+	MissingFieldSpotFracWarn       float64
+	MissingFieldSpotDiffWarn       float64
+	MissingFieldInnerQnWarn        float64
 
 	// Deterministic 12-cell Reblur physics + Laplacian fallback thresholds
 	ReblurMedianReject     float64
@@ -108,6 +116,14 @@ func DefaultQualityGateThresholds() QualityGateThresholds {
 		QnFieldGlareWarn:               0.48,
 		FieldClip248Warn:               0.25,
 		FieldClipWhitePaperMedianGuard: 215.0,
+		SpecularSpotMinGray:            235.0,
+		SpecularSpotMedianDelta:        35.0,
+		SpecularSpotFracWarn:           0.003,
+		SpecularSpotDiffWarn:           45.0,
+		SpecularSpotQnWarn:             0.45,
+		MissingFieldSpotFracWarn:       0.002,
+		MissingFieldSpotDiffWarn:       30.0,
+		MissingFieldInnerQnWarn:        0.45,
 
 		ReblurMedianReject:     0.28,
 		ReblurMedianWarn:       0.37,
@@ -1192,6 +1208,64 @@ var nonTextFieldLabels = map[string]bool{
 	"CoatOfArms": true,
 }
 
+var specularExcludeLabels = map[string]bool{
+	"Face":       true,
+	"CoatOfArms": true,
+	"Stamp":      true,
+}
+
+type requiredFieldsPrefix struct {
+	prefix string
+	fields []string
+}
+
+// Core identifying fields expected on clean full-document scans. If one disappears
+// alongside a localized specular hotspot or inner QualityNet glare peak, it is a
+// strong indicator that glare erased the field before TextFieldsDetector could see it.
+var requiredFieldsByPrefix = []requiredFieldsPrefix{
+	{"INTPASSPORT_", []string{"Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"}},
+	{"EXTPASSPORT", []string{"Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"}},
+	{"DL_", []string{"Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"}},
+	{"SNILS_", []string{"Last_name_ru", "First_name_ru", "Licence_number"}},
+	{"STS_", []string{"Licence_number", "Reg_number"}},
+}
+
+func requiredFieldsForDocType(docType string) []string {
+	if docType == "" || strings.HasPrefix(docType, "INTPASSPORTADDR") {
+		return nil
+	}
+	for _, entry := range requiredFieldsByPrefix {
+		if strings.HasPrefix(docType, entry.prefix) {
+			return entry.fields
+		}
+	}
+	return nil
+}
+
+// histMedianU8 computes the exact median from a 256-bin uint8 histogram (O(256), zero sort).
+func histMedianU8(hist *[256]int, n int) float64 {
+	if n <= 0 {
+		return 0.0
+	}
+	halfLo := (n - 1) / 2
+	halfHi := n / 2
+	acc := 0
+	vLo, vHi := 0, 0
+	foundLo := false
+	for b := 0; b < 256; b++ {
+		acc += hist[b]
+		if !foundLo && acc > halfLo {
+			vLo = b
+			foundLo = true
+		}
+		if acc > halfHi {
+			vHi = b
+			break
+		}
+	}
+	return 0.5 * float64(vLo+vHi)
+}
+
 func metricFloat64(metrics map[string]any, key string) (float64, bool) {
 	v, ok := metrics[key]
 	if !ok || v == nil {
@@ -1211,23 +1285,29 @@ func metricFloat64(metrics map[string]any, key string) (float64, bool) {
 	}
 }
 
-// ApplyFieldGlareCheck projects localized glare signals onto detected text-field bounding boxes.
-// Mirrors pipeline/quality_gate.py::apply_field_glare_check.
+// ApplyFieldGlareCheck projects localized glare signals onto text fields and detects
+// field-erasing specular hotspots. Mirrors pipeline/quality_gate.py::apply_field_glare_check.
 //
 // Runs after TextFieldsDetector without extra model calls:
-//   - Projects the already-computed 32x32 QualityNet glare map onto each text box
-//     (>= QnFieldGlareWarn catches soft glare haze over a single field);
-//   - Measures full-resolution saturated pixel fraction (gray >= 248) inside each text box
-//     when photo_median < FieldClipWhitePaperMedianGuard (protects white-paper scans while
-//     catching small intense specular spots directly over a surname/number).
+//  1. Projects the 32x32 QualityNet glare map (>= QnFieldGlareWarn) and full-res saturation
+//     (gray >= 248, >= FieldClip248Warn when photo_median < FieldClipWhitePaperMedianGuard)
+//     onto detected text boxes.
+//  2. Detects 8-connected specular hotspots (gray >= max(SpecularSpotMinGray, photo_median +
+//     SpecularSpotMedianDelta)) inside the inner document area (excluding outer 5% border and
+//     Face/CoatOfArms/Stamp):
+//     - Strong hotspot confirmed by QualityNet warns even when glare erased a field completely
+//       so no text box was detected.
+//     - Missing required field for docType combined with either a localized hotspot or inner
+//       QualityNet glare peak warns and reports the missing field(s) in glare_missing_fields.
 func ApplyFieldGlareCheck(
 	gate *QualityGateResult,
 	docImg imaging.Image,
 	boxes []postprocess.Box,
 	glareMap []float32,
+	docType string,
 	thr QualityGateThresholds,
 ) *QualityGateResult {
-	if gate == nil || docImg.Empty() || len(boxes) == 0 {
+	if gate == nil || docImg.Empty() {
 		return gate
 	}
 	h, w := docImg.Height(), docImg.Width()
@@ -1261,17 +1341,37 @@ func ApplyFieldGlareCheck(
 	}
 	scale := math.Min(1.0, float64(modules.QualityNetInputSize)/float64(maxSide))
 
+	type rectInt struct {
+		x1, y1, x2, y2 int
+	}
+
 	maxFieldQn := 0.0
 	maxFieldClip := 0.0
 	glaredFields := []string{}
 	seenFields := map[string]bool{}
+	detectedLabels := map[string]bool{}
+	var excludedRects []rectInt
 
 	for _, b := range boxes {
 		label := b.Label
-		if label == "" || nonTextFieldLabels[label] {
+		if label == "" {
 			continue
 		}
+		detectedLabels[label] = true
+
 		if b.X2 <= b.X1 || b.Y2 <= b.Y1 {
+			continue
+		}
+
+		if specularExcludeLabels[label] {
+			ex1 := clampInt(int(math.RoundToEven(b.X1)), 0, w-1)
+			ey1 := clampInt(int(math.RoundToEven(b.Y1)), 0, h-1)
+			ex2 := clampInt(int(math.RoundToEven(b.X2)), ex1+1, w)
+			ey2 := clampInt(int(math.RoundToEven(b.Y2)), ey1+1, h)
+			excludedRects = append(excludedRects, rectInt{ex1, ey1, ex2, ey2})
+		}
+
+		if nonTextFieldLabels[label] {
 			continue
 		}
 
@@ -1305,18 +1405,18 @@ func ApplyFieldGlareCheck(
 			ix2 := clampInt(int(math.RoundToEven(b.X2)), ix1+1, w)
 			iy2 := clampInt(int(math.RoundToEven(b.Y2)), iy1+1, h)
 			total := 0
-			sat := 0
+			satCount := 0
 			for y := iy1; y < iy2; y++ {
 				row := y * w
 				for x := ix1; x < ix2; x++ {
 					total++
 					if gray[row+x] >= 248 {
-						sat++
+						satCount++
 					}
 				}
 			}
 			if total > 0 {
-				clipVal = float64(sat) / float64(total)
+				clipVal = float64(satCount) / float64(total)
 				if clipVal > maxFieldClip {
 					maxFieldClip = clipVal
 				}
@@ -1331,6 +1431,237 @@ func ApplyFieldGlareCheck(
 		}
 	}
 
+	// --- Step 2: Box-independent specular hotspot & inner QualityNet glare peak ---
+	spotFrac := 0.0
+	spotQn := 0.0
+	spotDiff := 0.0
+	if hasGray && hasPMed {
+		my := int(math.RoundToEven(float64(h) * 0.05))
+		if my < 1 {
+			my = 1
+		}
+		mx := int(math.RoundToEven(float64(w) * 0.05))
+		if mx < 1 {
+			mx = 1
+		}
+		if h > 2*my && w > 2*mx {
+			satThr := math.Max(thr.SpecularSpotMinGray, pMed+thr.SpecularSpotMedianDelta)
+			satThrInt := int(math.Ceil(satThr))
+
+			// 0 = background, 1 = unvisited foreground, 2 = visited foreground.
+			// After BFS finishes, sat == 0 is background and sat > 0 is foreground.
+			sat := make([]byte, w*h)
+			for y := my; y < h-my; y++ {
+				row := y * w
+				for x := mx; x < w-mx; x++ {
+					if int(gray[row+x]) >= satThrInt {
+						sat[row+x] = 1
+					}
+				}
+			}
+			for _, r := range excludedRects {
+				for y := r.y1; y < r.y2; y++ {
+					row := y * w
+					for x := r.x1; x < r.x2; x++ {
+						sat[row+x] = 0
+					}
+				}
+			}
+
+			bestArea := 0
+			bestX, bestY, bestW, bestH := 0, 0, 0, 0
+			var queue []int
+			for y := my; y < h-my; y++ {
+				row := y * w
+				for x := mx; x < w-mx; x++ {
+					start := row + x
+					if sat[start] != 1 {
+						continue
+					}
+					sat[start] = 2
+					queue = append(queue[:0], start)
+					area := 0
+					minX, maxX := x, x
+					minY, maxY := y, y
+					for head := 0; head < len(queue); head++ {
+						cur := queue[head]
+						area++
+						cy := cur / w
+						cx := cur - cy*w
+						if cx < minX {
+							minX = cx
+						}
+						if cx > maxX {
+							maxX = cx
+						}
+						if cy < minY {
+							minY = cy
+						}
+						if cy > maxY {
+							maxY = cy
+						}
+						for dy := -1; dy <= 1; dy++ {
+							ny := cy + dy
+							if ny < my || ny >= h-my {
+								continue
+							}
+							nrow := ny * w
+							for dx := -1; dx <= 1; dx++ {
+								if dx == 0 && dy == 0 {
+									continue
+								}
+								nx := cx + dx
+								if nx < mx || nx >= w-mx {
+									continue
+								}
+								nidx := nrow + nx
+								if sat[nidx] == 1 {
+									sat[nidx] = 2
+									queue = append(queue, nidx)
+								}
+							}
+						}
+					}
+					if area > bestArea {
+						bestArea = area
+						bestX = minX
+						bestY = minY
+						bestW = maxX - minX + 1
+						bestH = maxY - minY + 1
+					}
+				}
+			}
+
+			if bestArea > 0 {
+				spotFrac = float64(bestArea) / float64(h*w)
+				if hasGmap {
+					gx1 := clampInt(int(math.Floor(float64(bestX)*scale/16.0)), 0, grid-1)
+					gy1 := clampInt(int(math.Floor(float64(bestY)*scale/16.0)), 0, grid-1)
+					xEnd := bestX + bestW - 1
+					if xEnd < bestX {
+						xEnd = bestX
+					}
+					yEnd := bestY + bestH - 1
+					if yEnd < bestY {
+						yEnd = bestY
+					}
+					gx2 := clampInt(int(math.Floor(float64(xEnd)*scale/16.0)), gx1, grid-1)
+					gy2 := clampInt(int(math.Floor(float64(yEnd)*scale/16.0)), gy1, grid-1)
+					spotQn = float64(glareMap[gy1*grid+gx1])
+					for gy := gy1; gy <= gy2; gy++ {
+						grow := gy * grid
+						for gx := gx1; gx <= gx2; gx++ {
+							if v := float64(glareMap[grow+gx]); v > spotQn {
+								spotQn = v
+							}
+						}
+					}
+				}
+
+				px1 := bestX - bestW
+				if px1 < 0 {
+					px1 = 0
+				}
+				py1 := bestY - bestH
+				if py1 < 0 {
+					py1 = 0
+				}
+				px2 := bestX + 2*bestW
+				if px2 > w {
+					px2 = w
+				}
+				py2 := bestY + 2*bestH
+				if py2 > h {
+					py2 = h
+				}
+
+				var bgHist [256]int
+				bgCount := 0
+				for y := py1; y < py2; y++ {
+					row := y * w
+					for x := px1; x < px2; x++ {
+						if sat[row+x] == 0 {
+							bgHist[gray[row+x]]++
+							bgCount++
+						}
+					}
+				}
+
+				var fgSum int64
+				fgCount := 0
+				for y := bestY; y < bestY+bestH; y++ {
+					row := y * w
+					for x := bestX; x < bestX+bestW; x++ {
+						if sat[row+x] > 0 {
+							fgSum += int64(gray[row+x])
+							fgCount++
+						}
+					}
+				}
+
+				if bgCount > 0 && fgCount > 0 {
+					spotDiff = float64(fgSum)/float64(fgCount) - histMedianU8(&bgHist, bgCount)
+				}
+			}
+		}
+	}
+
+	innerQnMax := 0.0
+	if hasGmap {
+		vh := clampInt(int(math.RoundToEven(float64(h)*scale/16.0)), 1, grid)
+		vw := clampInt(int(math.RoundToEven(float64(w)*scale/16.0)), 1, grid)
+		y0, y1 := 0, vh
+		if vh >= 6 {
+			y0, y1 = 1, vh-1
+		}
+		x0, x1 := 0, vw
+		if vw >= 6 {
+			x0, x1 = 1, vw-1
+		}
+		for gy := y0; gy < y1; gy++ {
+			cyDoc := (float64(gy) + 0.5) * 16.0 / scale
+			grow := gy * grid
+			for gx := x0; gx < x1; gx++ {
+				cxDoc := (float64(gx) + 0.5) * 16.0 / scale
+				excluded := false
+				for _, r := range excludedRects {
+					if cxDoc >= float64(r.x1) && cxDoc <= float64(r.x2) &&
+						cyDoc >= float64(r.y1) && cyDoc <= float64(r.y2) {
+						excluded = true
+						break
+					}
+				}
+				if excluded {
+					continue
+				}
+				if v := float64(glareMap[grow+gx]); v > innerQnMax {
+					innerQnMax = v
+				}
+			}
+		}
+	}
+
+	// --- Step 3: Missing required fields check ---
+	reqFields := requiredFieldsForDocType(docType)
+	var missingReq []string
+	for _, f := range reqFields {
+		if !detectedLabels[f] {
+			missingReq = append(missingReq, f)
+		}
+	}
+
+	strongSpotWarn := spotFrac >= thr.SpecularSpotFracWarn &&
+		spotDiff >= thr.SpecularSpotDiffWarn &&
+		spotQn >= thr.SpecularSpotQnWarn
+	missingFieldGlareWarn := len(missingReq) > 0 &&
+		((spotFrac >= thr.MissingFieldSpotFracWarn && spotDiff >= thr.MissingFieldSpotDiffWarn) ||
+			innerQnMax >= thr.MissingFieldInnerQnWarn)
+
+	glareMissingFields := []string{}
+	if missingFieldGlareWarn {
+		glareMissingFields = missingReq
+	}
+
 	if hasGmap {
 		gate.Metrics["field_glare_max"] = tensor.RoundHalfEven(maxFieldQn, 4)
 	} else {
@@ -1342,8 +1673,29 @@ func ApplyFieldGlareCheck(
 		gate.Metrics["field_clip248_max"] = nil
 	}
 	gate.Metrics["glared_fields"] = glaredFields
+	if hasGray {
+		gate.Metrics["specular_spot_frac"] = tensor.RoundHalfEven(spotFrac, 5)
+	} else {
+		gate.Metrics["specular_spot_frac"] = nil
+	}
+	if hasGray && hasGmap {
+		gate.Metrics["specular_spot_qn"] = tensor.RoundHalfEven(spotQn, 4)
+	} else {
+		gate.Metrics["specular_spot_qn"] = nil
+	}
+	if hasGray {
+		gate.Metrics["specular_spot_diff"] = tensor.RoundHalfEven(spotDiff, 1)
+	} else {
+		gate.Metrics["specular_spot_diff"] = nil
+	}
+	if hasGmap {
+		gate.Metrics["inner_glare_max"] = tensor.RoundHalfEven(innerQnMax, 4)
+	} else {
+		gate.Metrics["inner_glare_max"] = nil
+	}
+	gate.Metrics["glare_missing_fields"] = glareMissingFields
 
-	if len(glaredFields) > 0 {
+	if len(glaredFields) > 0 || strongSpotWarn || missingFieldGlareWarn {
 		hasGlare := false
 		for _, r := range gate.Reasons {
 			if r.Code == "glare" {
@@ -1352,10 +1704,19 @@ func ApplyFieldGlareCheck(
 			}
 		}
 		if !hasGlare {
-			if maxFieldClip >= thr.FieldClip248Warn && maxFieldQn < thr.QnFieldGlareWarn {
-				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldClip, thr.FieldClip248Warn))
-			} else {
-				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldQn, thr.QnFieldGlareWarn))
+			switch {
+			case len(glaredFields) > 0:
+				if maxFieldClip >= thr.FieldClip248Warn && maxFieldQn < thr.QnFieldGlareWarn {
+					gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldClip, thr.FieldClip248Warn))
+				} else {
+					gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", maxFieldQn, thr.QnFieldGlareWarn))
+				}
+			case strongSpotWarn:
+				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", spotQn, thr.SpecularSpotQnWarn))
+			case innerQnMax >= thr.MissingFieldInnerQnWarn:
+				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", innerQnMax, thr.MissingFieldInnerQnWarn))
+			default:
+				gate.Reasons = append(gate.Reasons, makeReason("glare", "warn", spotFrac, thr.MissingFieldSpotFracWarn))
 			}
 		}
 		if gate.Status == "pass" {

@@ -989,12 +989,13 @@ public class Recognizer(
             results.boxes = fields.map { f ->
                 RawBox(f.box.x1, f.box.y1, f.box.x2, f.box.y2, f.box.conf, f.box.cls, f.box.label)
             }.toMutableList()
-            if (gateMode != "off" && results.qualityGate != null && fields.isNotEmpty()) {
+            if (gateMode != "off" && results.qualityGate != null) {
                 results.qualityGate = QualityGate.applyFieldGlareCheck(
                     gate = results.qualityGate!!,
                     docImg = deskewed,
                     boxes = fields.map { it.box },
                     glareMap = qnResult?.glareMap,
+                    docType = meta.docType,
                 )
             }
 

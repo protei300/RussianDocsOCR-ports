@@ -208,6 +208,12 @@ fun ScannerTopBar(
             )
         },
         actions = {
+            Text(
+                text = "v${BuildConfig.VERSION_NAME}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                modifier = Modifier.padding(end = 2.dp),
+            )
             IconButton(onClick = onSettingsClick) {
                 Icon(Icons.Rounded.Tune, contentDescription = "Настройки")
             }

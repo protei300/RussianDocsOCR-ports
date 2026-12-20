@@ -867,13 +867,14 @@ public sealed class Recognizer : IDisposable
                 f.Box.X1, f.Box.Y1, f.Box.X2, f.Box.Y2, f.Box.Conf, f.Box.Cls, f.Box.Label))];
             try
             {
-                if (qgMode != "off" && results.QualityGate is not null && fields.Count > 0)
+                if (qgMode != "off" && results.QualityGate is not null)
                 {
                     results.QualityGate = QualityGate.ApplyFieldGlareCheck(
                         results.QualityGate,
                         deskewed,
                         [.. fields.Select(f => f.Box)],
-                        qnGlareMap);
+                        qnGlareMap,
+                        docType: meta.DocType);
                 }
                 options.Sink.Emit("fields.bbox", BoxesPayload(fields.Select(f => f.Box)));
                 if (options.UpTo == "fields.bbox")

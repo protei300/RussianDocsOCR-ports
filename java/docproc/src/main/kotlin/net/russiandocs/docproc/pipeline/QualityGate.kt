@@ -42,10 +42,18 @@ public data class QualityGateThresholds(
     val qnBlurP90Warn: Double = 0.32,
     val qnGlareWarn: Double = 0.72,
     val qnGlareMaxWarn: Double = 0.82,
-    // Localized field-aware glare thresholds (calibrated on samples/ + Passports_Damir)
+    // Localized field-aware & specular-spot glare thresholds (calibrated on samples/ + Passports_Damir)
     val qnFieldGlareWarn: Double = 0.48,
     val fieldClip248Warn: Double = 0.25,
     val fieldClipWhitePaperMedianGuard: Double = 215.0,
+    val specularSpotMinGray: Double = 235.0,
+    val specularSpotMedianDelta: Double = 35.0,
+    val specularSpotFracWarn: Double = 0.003,
+    val specularSpotDiffWarn: Double = 45.0,
+    val specularSpotQnWarn: Double = 0.45,
+    val missingFieldSpotFracWarn: Double = 0.002,
+    val missingFieldSpotDiffWarn: Double = 30.0,
+    val missingFieldInnerQnWarn: Double = 0.45,
 
     // Deterministic 12-cell Reblur physics + Laplacian fallback when QualityNet is unavailable
     val reblurMedianReject: Double = 0.28,
@@ -393,29 +401,66 @@ public object QualityGate {
     }
 
     private val NON_TEXT_FIELD_LABELS: Set<String> = setOf("Face", "Signature", "Stamp", "CoatOfArms")
+    private val SPECULAR_EXCLUDE_LABELS: Set<String> = setOf("Face", "CoatOfArms", "Stamp")
+
+    private val REQUIRED_FIELDS_BY_PREFIX: List<Pair<String, List<String>>> = listOf(
+        "INTPASSPORT_" to listOf("Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"),
+        "EXTPASSPORT" to listOf("Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"),
+        "DL_" to listOf("Last_name_ru", "First_name_ru", "Birth_date", "Licence_number"),
+        "SNILS_" to listOf("Last_name_ru", "First_name_ru", "Licence_number"),
+        "STS_" to listOf("Licence_number", "Reg_number"),
+    )
+
+    private fun requiredFieldsForDocType(docType: String?): List<String> {
+        if (docType.isNullOrEmpty() || docType.startsWith("INTPASSPORTADDR")) return emptyList()
+        for ((prefix, fields) in REQUIRED_FIELDS_BY_PREFIX) {
+            if (docType.startsWith(prefix)) return fields
+        }
+        return emptyList()
+    }
+
+    private fun histMedianU8(hist: IntArray, count: Int): Double {
+        if (count <= 0) return 0.0
+        val halfLo = (count - 1) / 2
+        val halfHi = count / 2
+        var acc = 0
+        var vLo = 0
+        var vHi = 0
+        var foundLo = false
+        for (b in 0 until 256) {
+            acc += hist[b]
+            if (!foundLo && acc > halfLo) {
+                vLo = b
+                foundLo = true
+            }
+            if (acc > halfHi) {
+                vHi = b
+                break
+            }
+        }
+        return 0.5 * (vLo + vHi)
+    }
 
     /**
-     * Projects localized glare signals onto detected text-field bounding boxes without extra model runs:
-     * - 32x32 QualityNet glare map (`>= 0.48` catches diffused glare haze over a field);
-     * - full-resolution saturated pixel fraction (`gray >= 248`, `>= 0.25`) gated by
-     *   `photo_median < 215` (protects white-paper scans while catching small intense specular
-     *   spots directly over a surname/number).
+     * Projects localized glare signals onto detected text-field bounding boxes and detects
+     * box-independent specular hotspots / field-erasing glare without extra model runs.
      */
     public fun applyFieldGlareCheck(
         gate: QualityGateResult,
         docImg: Image?,
         boxes: List<Box>,
         glareMap: FloatArray? = null,
+        docType: String? = null,
         thresholds: QualityGateThresholds = DEFAULT_THRESHOLDS,
     ): QualityGateResult {
-        if (docImg == null || docImg.isEmpty || docImg.width <= 0 || docImg.height <= 0 || boxes.isEmpty()) {
+        if (docImg == null || docImg.isEmpty || docImg.width <= 0 || docImg.height <= 0) {
             return gate
         }
         val h = docImg.height
         val w = docImg.width
         val pMed = (gate.metrics["photo_median"] as? Number)?.toDouble()
         val allowClip = pMed != null && pMed < thresholds.fieldClipWhitePaperMedianGuard
-        val hasGmap = glareMap != null && glareMap.size >= 32 * 32
+        val gmap = if (glareMap != null && glareMap.size >= 32 * 32) glareMap else null
 
         val grayMat = if (allowClip) toGrayU8Mat(docImg.mat) else null
         try {
@@ -425,15 +470,26 @@ public object QualityGate {
             var maxFieldClip = 0.0
             val glaredFields = ArrayList<String>()
             val seen = HashSet<String>()
+            val detectedLabels = HashSet<String>()
+            val excludedRects = ArrayList<IntArray>()
 
             for (box in boxes) {
                 val label = box.label
-                if (label.isEmpty() || label in NON_TEXT_FIELD_LABELS) continue
+                if (label.isEmpty()) continue
+                detectedLabels += label
                 if (box.x2 <= box.x1 || box.y2 <= box.y1) continue
 
+                if (label in SPECULAR_EXCLUDE_LABELS) {
+                    val ex1 = PyNum.roundHalfEvenToInt(box.x1).coerceIn(0, w - 1)
+                    val ey1 = PyNum.roundHalfEvenToInt(box.y1).coerceIn(0, h - 1)
+                    val ex2 = PyNum.roundHalfEvenToInt(box.x2).coerceIn(ex1 + 1, w)
+                    val ey2 = PyNum.roundHalfEvenToInt(box.y2).coerceIn(ey1 + 1, h)
+                    excludedRects += intArrayOf(ex1, ey1, ex2, ey2)
+                }
+                if (label in NON_TEXT_FIELD_LABELS) continue
+
                 var qnVal = 0.0
-                if (hasGmap) {
-                    val gm = glareMap!!
+                if (gmap != null) {
                     val gx1 = floor(box.x1 * scale / 16.0).toInt().coerceIn(0, 31)
                     val gy1 = floor(box.y1 * scale / 16.0).toInt().coerceIn(0, 31)
                     val gx2 = floor(max(box.x1, box.x2 - 1e-3) * scale / 16.0).toInt().coerceIn(gx1, 31)
@@ -441,7 +497,7 @@ public object QualityGate {
                     for (gy in gy1..gy2) {
                         val rowOff = gy * 32
                         for (gx in gx1..gx2) {
-                            val v = gm[rowOff + gx].toDouble()
+                            val v = gmap[rowOff + gx].toDouble()
                             if (v > qnVal) qnVal = v
                         }
                     }
@@ -475,20 +531,219 @@ public object QualityGate {
                 }
             }
 
+            // Step 2: Box-independent specular hotspot (8-connected BFS on saturated inner pixels)
+            var spotFrac = 0.0
+            var spotQn = 0.0
+            var spotDiff = 0.0
+            if (grayBytes != null && pMed != null) {
+                val my = max(1, PyNum.roundHalfEvenToInt(h * 0.05))
+                val mx = max(1, PyNum.roundHalfEvenToInt(w * 0.05))
+                if (h > 2 * my && w > 2 * mx) {
+                    val satThr = max(
+                        thresholds.specularSpotMinGray,
+                        pMed + thresholds.specularSpotMedianDelta,
+                    )
+                    val sat = ByteArray(h * w)
+                    for (y in my until h - my) {
+                        val rowOff = y * w
+                        for (x in mx until w - mx) {
+                            if ((grayBytes[rowOff + x].toInt() and 0xFF).toDouble() >= satThr) {
+                                sat[rowOff + x] = 1
+                            }
+                        }
+                    }
+                    for (r in excludedRects) {
+                        for (y in r[1] until r[3]) {
+                            val rowOff = y * w
+                            for (x in r[0] until r[2]) {
+                                sat[rowOff + x] = 0
+                            }
+                        }
+                    }
+
+                    val visited = ByteArray(h * w)
+                    val queue = IntArray(h * w)
+                    var bestArea = 0
+                    var bestX1 = 0
+                    var bestY1 = 0
+                    var bestX2 = 0
+                    var bestY2 = 0
+                    for (y in my until h - my) {
+                        val rowOff = y * w
+                        for (x in mx until w - mx) {
+                            val start = rowOff + x
+                            if (sat[start].toInt() == 0 || visited[start].toInt() != 0) continue
+                            var head = 0
+                            var tail = 0
+                            queue[tail++] = start
+                            visited[start] = 1
+                            var minX = x
+                            var maxX = x
+                            var minY = y
+                            var maxY = y
+                            while (head < tail) {
+                                val cur = queue[head++]
+                                val cy = cur / w
+                                val cx = cur - cy * w
+                                if (cx < minX) minX = cx
+                                if (cx > maxX) maxX = cx
+                                if (cy < minY) minY = cy
+                                if (cy > maxY) maxY = cy
+                                for (dy in -1..1) {
+                                    val ny = cy + dy
+                                    if (ny < my || ny >= h - my) continue
+                                    val nRow = ny * w
+                                    for (dx in -1..1) {
+                                        if (dx == 0 && dy == 0) continue
+                                        val nx = cx + dx
+                                        if (nx < mx || nx >= w - mx) continue
+                                        val nIdx = nRow + nx
+                                        if (sat[nIdx].toInt() != 0 && visited[nIdx].toInt() == 0) {
+                                            visited[nIdx] = 1
+                                            queue[tail++] = nIdx
+                                        }
+                                    }
+                                }
+                            }
+                            if (tail > bestArea) {
+                                bestArea = tail
+                                bestX1 = minX
+                                bestY1 = minY
+                                bestX2 = maxX + 1
+                                bestY2 = maxY + 1
+                            }
+                        }
+                    }
+
+                    if (bestArea > 0) {
+                        spotFrac = bestArea.toDouble() / (h.toDouble() * w.toDouble())
+                        val bw = bestX2 - bestX1
+                        val bh = bestY2 - bestY1
+                        if (gmap != null) {
+                            val gx1 = floor(bestX1 * scale / 16.0).toInt().coerceIn(0, 31)
+                            val gy1 = floor(bestY1 * scale / 16.0).toInt().coerceIn(0, 31)
+                            val gx2 = floor(max(bestX1, bestX2 - 1) * scale / 16.0).toInt().coerceIn(gx1, 31)
+                            val gy2 = floor(max(bestY1, bestY2 - 1) * scale / 16.0).toInt().coerceIn(gy1, 31)
+                            for (gy in gy1..gy2) {
+                                val rowOff = gy * 32
+                                for (gx in gx1..gx2) {
+                                    val v = gmap[rowOff + gx].toDouble()
+                                    if (v > spotQn) spotQn = v
+                                }
+                            }
+                        }
+                        val px1 = max(0, bestX1 - bw)
+                        val py1 = max(0, bestY1 - bh)
+                        val px2 = min(w, bestX1 + 2 * bw)
+                        val py2 = min(h, bestY1 + 2 * bh)
+                        val bgHist = IntArray(256)
+                        var bgCount = 0
+                        for (yy in py1 until py2) {
+                            val rowOff = yy * w
+                            for (xx in px1 until px2) {
+                                if (sat[rowOff + xx].toInt() == 0) {
+                                    bgHist[grayBytes[rowOff + xx].toInt() and 0xFF]++
+                                    bgCount++
+                                }
+                            }
+                        }
+                        var fgSum = 0L
+                        var fgCount = 0
+                        for (yy in bestY1 until bestY2) {
+                            val rowOff = yy * w
+                            for (xx in bestX1 until bestX2) {
+                                if (sat[rowOff + xx].toInt() != 0) {
+                                    fgSum += (grayBytes[rowOff + xx].toInt() and 0xFF)
+                                    fgCount++
+                                }
+                            }
+                        }
+                        if (bgCount > 0 && fgCount > 0) {
+                            spotDiff = (fgSum.toDouble() / fgCount.toDouble()) - histMedianU8(bgHist, bgCount)
+                        }
+                    }
+                }
+            }
+
+            var innerQnMax = 0.0
+            if (gmap != null) {
+                val vh = PyNum.roundHalfEvenToInt(h * scale / 16.0).coerceIn(1, 32)
+                val vw = PyNum.roundHalfEvenToInt(w * scale / 16.0).coerceIn(1, 32)
+                val y0 = if (vh >= 6) 1 else 0
+                val y1 = if (vh >= 6) vh - 1 else vh
+                val x0 = if (vw >= 6) 1 else 0
+                val x1 = if (vw >= 6) vw - 1 else vw
+                for (gy in y0 until y1) {
+                    val cyDoc = (gy + 0.5) * 16.0 / scale
+                    val rowOff = gy * 32
+                    for (gx in x0 until x1) {
+                        val cxDoc = (gx + 0.5) * 16.0 / scale
+                        var inExcluded = false
+                        for (r in excludedRects) {
+                            if (cxDoc >= r[0] && cxDoc <= r[2] && cyDoc >= r[1] && cyDoc <= r[3]) {
+                                inExcluded = true
+                                break
+                            }
+                        }
+                        if (inExcluded) continue
+                        val v = gmap[rowOff + gx].toDouble()
+                        if (v > innerQnMax) innerQnMax = v
+                    }
+                }
+            }
+
+            // Step 3: Missing required fields check
+            val reqFields = requiredFieldsForDocType(docType)
+            val missingReq = if (reqFields.isNotEmpty()) {
+                reqFields.filter { it !in detectedLabels }
+            } else {
+                emptyList()
+            }
+
+            val strongSpotWarn =
+                spotFrac >= thresholds.specularSpotFracWarn &&
+                    spotDiff >= thresholds.specularSpotDiffWarn &&
+                    spotQn >= thresholds.specularSpotQnWarn
+            val missingFieldGlareWarn =
+                missingReq.isNotEmpty() && (
+                    (spotFrac >= thresholds.missingFieldSpotFracWarn &&
+                        spotDiff >= thresholds.missingFieldSpotDiffWarn) ||
+                        innerQnMax >= thresholds.missingFieldInnerQnWarn
+                    )
+            val glareMissingFields = if (missingFieldGlareWarn) missingReq else emptyList()
+
             val updatedMetrics = LinkedHashMap<String, Any?>(gate.metrics)
-            updatedMetrics["field_glare_max"] = if (hasGmap) PyNum.roundDecimal(maxFieldQn, 4) else null
+            updatedMetrics["field_glare_max"] = if (gmap != null) PyNum.roundDecimal(maxFieldQn, 4) else null
             updatedMetrics["field_clip248_max"] = if (grayBytes != null) PyNum.roundDecimal(maxFieldClip, 4) else null
             updatedMetrics["glared_fields"] = glaredFields
+            updatedMetrics["specular_spot_frac"] = if (grayBytes != null) PyNum.roundDecimal(spotFrac, 5) else null
+            updatedMetrics["specular_spot_qn"] = if (grayBytes != null && gmap != null) PyNum.roundDecimal(spotQn, 4) else null
+            updatedMetrics["specular_spot_diff"] = if (grayBytes != null) PyNum.roundDecimal(spotDiff, 1) else null
+            updatedMetrics["inner_glare_max"] = if (gmap != null) PyNum.roundDecimal(innerQnMax, 4) else null
+            updatedMetrics["glare_missing_fields"] = glareMissingFields
 
             val updatedReasons = ArrayList<QualityGateReason>(gate.reasons)
             var updatedStatus = gate.status
-            if (glaredFields.isNotEmpty()) {
+            if (glaredFields.isNotEmpty() || strongSpotWarn || missingFieldGlareWarn) {
                 val hasGlare = updatedReasons.any { it.code == "glare" }
                 if (!hasGlare) {
-                    if (maxFieldClip >= thresholds.fieldClip248Warn && maxFieldQn < thresholds.qnFieldGlareWarn) {
-                        updatedReasons += reason("glare", "warn", maxFieldClip, thresholds.fieldClip248Warn)
-                    } else {
-                        updatedReasons += reason("glare", "warn", maxFieldQn, thresholds.qnFieldGlareWarn)
+                    when {
+                        glaredFields.isNotEmpty() -> {
+                            if (maxFieldClip >= thresholds.fieldClip248Warn && maxFieldQn < thresholds.qnFieldGlareWarn) {
+                                updatedReasons += reason("glare", "warn", maxFieldClip, thresholds.fieldClip248Warn)
+                            } else {
+                                updatedReasons += reason("glare", "warn", maxFieldQn, thresholds.qnFieldGlareWarn)
+                            }
+                        }
+                        strongSpotWarn -> {
+                            updatedReasons += reason("glare", "warn", spotQn, thresholds.specularSpotQnWarn)
+                        }
+                        innerQnMax >= thresholds.missingFieldInnerQnWarn -> {
+                            updatedReasons += reason("glare", "warn", innerQnMax, thresholds.missingFieldInnerQnWarn)
+                        }
+                        else -> {
+                            updatedReasons += reason("glare", "warn", spotFrac, thresholds.missingFieldSpotFracWarn)
+                        }
                     }
                 }
                 if (updatedStatus == "pass") {

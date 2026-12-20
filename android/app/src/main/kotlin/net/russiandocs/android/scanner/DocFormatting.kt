@@ -257,13 +257,17 @@ object DocFormatting {
             val glaredFields = (gate.metrics["glared_fields"] as? List<*>)
                 ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
                 ?: emptyList()
+            val missingGlareFields = (gate.metrics["glare_missing_fields"] as? List<*>)
+                ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
+                ?: emptyList()
+            val affectedGlareFields = if (glaredFields.isNotEmpty()) glaredFields else missingGlareFields
             for (reason in gate.reasons) {
                 if (reason.severity != "warn" && reason.severity != "reject") continue
                 val label = when (reason.code) {
                     "blur" -> "Размытие"
-                    "glare" -> if (glaredFields.isNotEmpty()) {
-                        val names = glaredFields.take(2).map { fieldLabel(it) }
-                        val suffix = if (glaredFields.size > 2) " +${glaredFields.size - 2}" else ""
+                    "glare" -> if (affectedGlareFields.isNotEmpty()) {
+                        val names = affectedGlareFields.take(2).map { fieldLabel(it) }
+                        val suffix = if (affectedGlareFields.size > 2) " +${affectedGlareFields.size - 2}" else ""
                         "Блик: ${names.joinToString(", ")}$suffix"
                     } else {
                         "Блик"
@@ -292,6 +296,12 @@ object DocFormatting {
         val gMax = (m["qn_glare_max"] as? Number)?.toDouble()
         val fGlare = (m["field_glare_max"] as? Number)?.toDouble()
         val fClip = (m["field_clip248_max"] as? Number)?.toDouble()
+        val spot = (m["specular_spot_frac"] as? Number)?.toDouble()
+        val spotDiff = (m["specular_spot_diff"] as? Number)?.toDouble()
+        val pMed = (m["photo_median"] as? Number)?.toDouble()
+        val missing = (m["glare_missing_fields"] as? List<*>)
+            ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
+            ?: emptyList()
         val parts = ArrayList<String>()
         parts += "QualityGate=${gate.status}"
         if (blur != null) parts += String.format(java.util.Locale.US, "blur=%.2f", blur)
@@ -300,6 +310,12 @@ object DocFormatting {
         }
         if (fGlare != null) parts += String.format(java.util.Locale.US, "fGlare=%.2f", fGlare)
         if (fClip != null) parts += String.format(java.util.Locale.US, "fClip=%.2f", fClip)
+        if (spot != null && spot > 0.0) {
+            val diffTxt = if (spotDiff != null) String.format(java.util.Locale.US, "/d%.0f", spotDiff) else ""
+            parts += String.format(java.util.Locale.US, "spot=%.2f%%%s", spot * 100.0, diffTxt)
+        }
+        if (pMed != null) parts += String.format(java.util.Locale.US, "med=%.0f", pMed)
+        if (missing.isNotEmpty()) parts += "miss=${missing.joinToString(",") { fieldLabel(it) }}"
         return parts.joinToString(" · ")
     }
 
