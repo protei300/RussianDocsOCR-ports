@@ -26,12 +26,14 @@ import net.russiandocs.android.engine.ProgressStageSink
 import net.russiandocs.docproc.NativeLibraries
 import net.russiandocs.docproc.imaging.Io
 import net.russiandocs.docproc.pipeline.Device
+import net.russiandocs.docproc.pipeline.LinkedDocuments
 import net.russiandocs.docproc.pipeline.OcrTier
 import net.russiandocs.docproc.pipeline.Recognizer
 import net.russiandocs.docproc.pipeline.RunOptions
 import net.russiandocs.docproc.registration.ReadStampEntry
 import net.russiandocs.docproc.registration.RegistrationPageReader
-import java.util.concurrent.atomic.AtomicReference
+import java.util.Collections
+import java.util.IdentityHashMap
 
 /**
  * Holds scan UI state, preview bitmap, and active [Recognizer] across configuration changes
@@ -42,6 +44,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     var uiState by mutableStateOf<ScannerUiState>(ScannerUiState.Home)
         private set
 
+    var pendingLinkBase by mutableStateOf<ScanSuccessState?>(null)
+        private set
+
+    var statusNotice by mutableStateOf<String?>(null)
+        private set
+
     var selectedProfile by mutableStateOf(PerformanceProfile.AUTO)
     var showDiagnostics by mutableStateOf(false)
 
@@ -49,7 +57,37 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private var registrationReader: RegistrationPageReader? = null
     private var recognizerKey: String = ""
     private var activeJob: Job? = null
-    private val currentPreviewBitmap = AtomicReference<Bitmap?>(null)
+    private val bitmapLock = Any()
+    private val managedBitmaps: MutableSet<Bitmap> = Collections.newSetFromMap(IdentityHashMap())
+
+    fun consumeStatusNotice() {
+        statusNotice = null
+    }
+
+    fun startLinkingCompanion() {
+        val current = (uiState as? ScannerUiState.Result)?.data ?: return
+        if (current.linkedSide != null) return
+        if (DocFormatting.addCompanionButtonLabel(current.docType) == null) return
+        activeJob?.cancel()
+        pendingLinkBase = current
+        uiState = ScannerUiState.Home
+    }
+
+    fun cancelLinking() {
+        val base = pendingLinkBase ?: return
+        activeJob?.cancel()
+        pendingLinkBase = null
+        uiState = ScannerUiState.Result(base)
+        pruneOrphanedBitmaps()
+    }
+
+    fun recognizeUriForLinking(uri: Uri) {
+        val current = (uiState as? ScannerUiState.Result)?.data
+        if (current != null && current.linkedSide == null && DocFormatting.addCompanionButtonLabel(current.docType) != null) {
+            pendingLinkBase = current
+        }
+        recognizeUri(uri)
+    }
 
     fun updateField(key: String, updatedValue: String) {
         val resultState = uiState as? ScannerUiState.Result ?: return
@@ -60,8 +98,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun resetToHome() {
         activeJob?.cancel()
+        pendingLinkBase = null
         uiState = ScannerUiState.Home
-        replacePreviewBitmap(null)
+        pruneOrphanedBitmaps()
     }
 
     fun recognizeUri(uri: Uri) {
@@ -72,10 +111,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }.getOrNull()
             }
             if (bytes == null) {
-                uiState = ScannerUiState.Unrecognized(
-                    title = "Не удалось открыть файл",
-                    message = "Выберите другое изображение из галереи или сделайте снимок камерой.",
-                )
+                val base = pendingLinkBase
+                if (base != null) {
+                    pendingLinkBase = null
+                    uiState = ScannerUiState.Result(base)
+                    statusNotice = "Не удалось открыть файл второй стороны"
+                    pruneOrphanedBitmaps()
+                } else {
+                    uiState = ScannerUiState.Unrecognized(
+                        title = "Не удалось открыть файл",
+                        message = "Выберите другое изображение из галереи или сделайте снимок камерой.",
+                    )
+                }
             } else {
                 recognizeBytes(bytes)
             }
@@ -90,10 +137,18 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }.getOrNull()
             }
             if (bytes == null) {
-                uiState = ScannerUiState.Unrecognized(
-                    title = "Демо-файл не найден",
-                    message = "Встроенный образец $assetPath отсутствует в этой сборке.",
-                )
+                val base = pendingLinkBase
+                if (base != null) {
+                    pendingLinkBase = null
+                    uiState = ScannerUiState.Result(base)
+                    statusNotice = "Демо-файл второй стороны не найден"
+                    pruneOrphanedBitmaps()
+                } else {
+                    uiState = ScannerUiState.Unrecognized(
+                        title = "Демо-файл не найден",
+                        message = "Встроенный образец $assetPath отсутствует в этой сборке.",
+                    )
+                }
             } else {
                 recognizeBytes(bytes)
             }
@@ -102,12 +157,12 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun recognizeBytes(rawBytes: ByteArray) {
         activeJob?.cancel()
-        replacePreviewBitmap(null)
+        val baseToLink = pendingLinkBase
 
         val appCtx = getApplication<Application>()
         val resolved = DeviceProfileResolver.resolve(appCtx, selectedProfile)
         val inputThumb = decodeThumbnail(rawBytes)
-        replacePreviewBitmap(inputThumb)
+        registerBitmap(inputThumb)
 
         val tStartNs = System.nanoTime()
         uiState = ScannerUiState.Processing(
@@ -116,6 +171,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             elapsedSec = 0.0,
             previewBitmap = inputThumb,
         )
+        pruneOrphanedBitmaps(extraKeep = inputThumb)
 
         val tickerJob = viewModelScope.launch {
             while (isActive) {
@@ -131,7 +187,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
         activeJob = viewModelScope.launch {
             try {
-                val nextState = withContext(Dispatchers.Default) {
+                val (nextState, notice) = withContext(Dispatchers.Default) {
                     NativeLibraries.load()
                     val setup = AndroidAssetsSetup.prepare(appCtx, useMmap = true)
 
@@ -232,17 +288,74 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                             val runMs = (System.nanoTime() - tRun0) / 1e6
                             val mem = MemorySnapshot.capture()
                             val canvasPreview = (res.canvas ?: img).let { AndroidImageCodec.toPreviewBitmap(it) }
+                            registerBitmap(canvasPreview)
+                            val newPreview = canvasPreview ?: inputThumb
 
                             if (effectiveDocType == "NONE" || (finalFields.isEmpty() && stamps.isEmpty())) {
-                                ScannerUiState.Unrecognized(
-                                    title = "Документ не распознан",
-                                    message = "Попробуйте убрать блики, положить документ на контрастный фон и сфотографировать целиком.",
-                                    previewBitmap = canvasPreview ?: inputThumb,
-                                )
-                            } else {
-                                if (canvasPreview != null) {
-                                    replacePreviewBitmap(canvasPreview)
+                                if (baseToLink != null) {
+                                    ScannerUiState.Result(baseToLink) to
+                                        "Вторая сторона не распознана — попробуйте снять чётче"
+                                } else {
+                                    ScannerUiState.Unrecognized(
+                                        title = "Документ не распознан",
+                                        message = "Попробуйте убрать блики, положить документ на контрастный фон и сфотографировать целиком.",
+                                        previewBitmap = newPreview,
+                                    ) to null
                                 }
+                            } else if (baseToLink != null && !LinkedDocuments.canLink(baseToLink.docType, effectiveDocType)) {
+                                ScannerUiState.Result(baseToLink) to
+                                    "Отсканирован «${DocFormatting.docTitle(effectiveDocType)}» — нельзя связать с «${DocFormatting.docTitle(baseToLink.docType)}»"
+                            } else if (baseToLink != null) {
+                                val baseIsPrimary = LinkedDocuments.isPrimarySide(baseToLink.docType)
+                                val merge = LinkedDocuments.mergeMaps(
+                                    primaryDocType = baseToLink.docType,
+                                    primaryFields = baseToLink.fields,
+                                    primaryNormalized = baseToLink.normalizedDates,
+                                    primaryChecks = baseToLink.fieldChecks,
+                                    primaryLeasing = if (baseToLink.leasingDetected) mapOf("leasing" to true) else null,
+                                    secondaryDocType = effectiveDocType,
+                                    secondaryFields = finalFields,
+                                    secondaryNormalized = finalNormalized,
+                                    secondaryChecks = HashMap(res.fieldChecks),
+                                    secondaryLeasing = res.leasing,
+                                )
+                                val primaryConf = if (baseIsPrimary) baseToLink.confidence else effectiveConf
+                                val primaryPreview = if (baseIsPrimary) baseToLink.previewBitmap else newPreview
+                                val primaryGate = if (baseIsPrimary) baseToLink.qualityGate else res.qualityGate
+                                val secondaryConf = if (baseIsPrimary) effectiveConf else baseToLink.confidence
+                                val secondaryPreview = if (baseIsPrimary) newPreview else baseToLink.previewBitmap
+                                val secondaryGate = if (baseIsPrimary) res.qualityGate else baseToLink.qualityGate
+                                val mergedStamps = when {
+                                    baseToLink.docType.startsWith("INTPASSPORTADDR") && baseToLink.stamps.isNotEmpty() -> baseToLink.stamps
+                                    effectiveDocType.startsWith("INTPASSPORTADDR") && stamps.isNotEmpty() -> stamps
+                                    baseToLink.stamps.isNotEmpty() -> baseToLink.stamps
+                                    else -> stamps
+                                }
+                                val merged = ScanSuccessState(
+                                    docType = merge.primaryDocType,
+                                    confidence = primaryConf,
+                                    fields = merge.fields,
+                                    normalizedDates = merge.normalized,
+                                    fieldChecks = merge.fieldChecks,
+                                    quality = if (baseIsPrimary) baseToLink.quality else LinkedHashMap(res.quality),
+                                    qualityGate = primaryGate,
+                                    leasingDetected = merge.leasing?.get("leasing") == true,
+                                    stamps = mergedStamps,
+                                    previewBitmap = primaryPreview,
+                                    linkedSide = LinkedSideInfo(
+                                        docType = merge.secondaryDocType,
+                                        confidence = secondaryConf,
+                                        previewBitmap = secondaryPreview,
+                                        qualityGate = secondaryGate,
+                                        licenceNumberMatch = merge.licenceNumberMatch,
+                                    ),
+                                    runMs = baseToLink.runMs + runMs,
+                                    peakPssMb = maxOf(baseToLink.peakPssMb, mem.totalPssMb),
+                                    extractedMb = maxOf(baseToLink.extractedMb, setup.extractedBytes / (1024.0 * 1024.0)),
+                                )
+                                ScannerUiState.Result(merged) to
+                                    "Стороны объединены: ${DocFormatting.linkedDocTitle(merged.docType, merged.linkedSide?.docType)}"
+                            } else {
                                 ScannerUiState.Result(
                                     ScanSuccessState(
                                         docType = effectiveDocType,
@@ -254,28 +367,40 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                         qualityGate = res.qualityGate,
                                         leasingDetected = res.leasing?.get("leasing") == true,
                                         stamps = stamps,
-                                        previewBitmap = canvasPreview ?: inputThumb,
+                                        previewBitmap = newPreview,
                                         runMs = runMs,
                                         peakPssMb = mem.totalPssMb,
                                         extractedMb = setup.extractedBytes / (1024.0 * 1024.0),
                                     ),
-                                )
+                                ) to null
                             }
                         }
                     } finally {
                         img.zeroAndClose()
                     }
                 }
+                pendingLinkBase = null
                 uiState = nextState
+                if (notice != null) {
+                    statusNotice = notice
+                }
+                pruneOrphanedBitmaps()
             } catch (_: CancellationException) {
                 rawBytes.fill(0)
             } catch (err: Throwable) {
                 rawBytes.fill(0)
-                uiState = ScannerUiState.Unrecognized(
-                    title = "Ошибка распознавания",
-                    message = err.message ?: "Не удалось обработать изображение.",
-                    previewBitmap = inputThumb,
-                )
+                if (baseToLink != null) {
+                    pendingLinkBase = null
+                    uiState = ScannerUiState.Result(baseToLink)
+                    statusNotice = "Вторая сторона не распознана — попробуйте снять чётче"
+                } else {
+                    uiState = ScannerUiState.Unrecognized(
+                        title = "Ошибка распознавания",
+                        message = err.message ?: "Не удалось обработать изображение.",
+                        previewBitmap = inputThumb,
+                    )
+                }
+                pruneOrphanedBitmaps()
             } finally {
                 tickerJob.cancel()
             }
@@ -294,13 +419,59 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }.getOrNull()
     }
 
-    private fun replacePreviewBitmap(next: Bitmap?) {
-        val prev = currentPreviewBitmap.getAndSet(next)
-        if (prev != null && prev !== next && !prev.isRecycled) {
-            viewModelScope.launch(Dispatchers.Main) {
-                delay(200)
-                if (!prev.isRecycled) prev.recycle()
+    private fun registerBitmap(bitmap: Bitmap?) {
+        if (bitmap == null || bitmap.isRecycled) return
+        synchronized(bitmapLock) {
+            managedBitmaps.add(bitmap)
+        }
+    }
+
+    private fun collectActiveBitmaps(extraKeep: Bitmap? = null): Set<Bitmap> {
+        val active: MutableSet<Bitmap> = Collections.newSetFromMap(IdentityHashMap())
+        if (extraKeep != null) active.add(extraKeep)
+        pendingLinkBase?.let { base ->
+            base.previewBitmap?.let { active.add(it) }
+            base.linkedSide?.previewBitmap?.let { active.add(it) }
+        }
+        when (val s = uiState) {
+            is ScannerUiState.Processing -> s.previewBitmap?.let { active.add(it) }
+            is ScannerUiState.Result -> {
+                s.data.previewBitmap?.let { active.add(it) }
+                s.data.linkedSide?.previewBitmap?.let { active.add(it) }
             }
+            is ScannerUiState.Unrecognized -> s.previewBitmap?.let { active.add(it) }
+            is ScannerUiState.Home -> Unit
+        }
+        return active
+    }
+
+    private fun pruneOrphanedBitmaps(extraKeep: Bitmap? = null) {
+        val active = collectActiveBitmaps(extraKeep)
+        val orphaned = synchronized(bitmapLock) {
+            val stale = managedBitmaps.filter { it !in active }
+            managedBitmaps.removeAll(stale.toSet())
+            stale
+        }
+        if (orphaned.isEmpty()) return
+        viewModelScope.launch(Dispatchers.Main) {
+            delay(200)
+            val stillActive = collectActiveBitmaps()
+            for (bmp in orphaned) {
+                if (bmp !in stillActive && !bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+        }
+    }
+
+    private fun recycleAllManagedBitmaps() {
+        val all = synchronized(bitmapLock) {
+            val copy = managedBitmaps.toList()
+            managedBitmaps.clear()
+            copy
+        }
+        for (bmp in all) {
+            if (!bmp.isRecycled) bmp.recycle()
         }
     }
 
@@ -328,6 +499,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         recognizer = null
         registrationReader?.close()
         registrationReader = null
-        currentPreviewBitmap.getAndSet(null)?.let { if (!it.isRecycled) it.recycle() }
+        recycleAllManagedBitmaps()
     }
 }

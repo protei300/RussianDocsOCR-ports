@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.PersistableBundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
@@ -24,6 +25,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +47,14 @@ class MainActivity : ComponentActivity() {
     ) { uri: Uri? ->
         if (uri != null) {
             viewModel.recognizeUri(uri)
+        }
+    }
+
+    private val pickLinkedImageLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            viewModel.recognizeUriForLinking(uri)
         }
     }
 
@@ -96,12 +106,25 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                LaunchedEffect(viewModel.statusNotice) {
+                    val notice = viewModel.statusNotice ?: return@LaunchedEffect
+                    notify(notice)
+                    viewModel.consumeStatusNotice()
+                }
+
+                BackHandler(enabled = viewModel.pendingLinkBase != null) {
+                    viewModel.cancelLinking()
+                }
+
                 Scaffold(
                     snackbarHost = { SnackbarHost(snackbarHostState) },
                     topBar = {
                         ScannerTopBar(
-                            showBack = viewModel.uiState !is ScannerUiState.Home,
-                            onBack = { viewModel.resetToHome() },
+                            showBack = viewModel.uiState !is ScannerUiState.Home || viewModel.pendingLinkBase != null,
+                            onBack = {
+                                if (viewModel.pendingLinkBase != null) viewModel.cancelLinking()
+                                else viewModel.resetToHome()
+                            },
                             onOfflineClick = { showPrivacyDialog = true },
                             onSettingsClick = { showSettingsSheet = true },
                         )
@@ -114,12 +137,22 @@ class MainActivity : ComponentActivity() {
                     ) {
                         when (val s = viewModel.uiState) {
                             is ScannerUiState.Home -> {
+                                val linkingContext = viewModel.pendingLinkBase?.let { base ->
+                                    DocFormatting.expectedCompanionLabel(base.docType)?.let { expected ->
+                                        LinkingContext(
+                                            baseDocType = base.docType,
+                                            expectedCompanionLabel = expected,
+                                        )
+                                    }
+                                }
                                 ScanHomeScreen(
                                     hasCameraPermission = hasCameraPermission,
                                     isCapturing = isCapturing,
                                     cameraController = cameraController,
                                     resolvedProfile = resolvedProfile,
                                     showDemoButton = BuildConfig.DEBUG,
+                                    linkingContext = linkingContext,
+                                    onCancelLinking = { viewModel.cancelLinking() },
                                     onRequestCameraPermission = {
                                         requestCameraLauncher.launch(Manifest.permission.CAMERA)
                                     },
@@ -142,7 +175,10 @@ class MainActivity : ComponentActivity() {
                             is ScannerUiState.Processing -> {
                                 ProcessingScreen(
                                     state = s,
-                                    onCancel = { viewModel.resetToHome() },
+                                    onCancel = {
+                                        if (viewModel.pendingLinkBase != null) viewModel.cancelLinking()
+                                        else viewModel.resetToHome()
+                                    },
                                 )
                             }
 
@@ -159,6 +195,8 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onShareAll = { text -> shareText(text) },
                                     onNewScan = { viewModel.resetToHome() },
+                                    onAddLinkedSideCamera = { viewModel.startLinkingCompanion() },
+                                    onAddLinkedSideGallery = { pickLinkedImageLauncher.launch(arrayOf("image/*")) },
                                 )
                             }
 

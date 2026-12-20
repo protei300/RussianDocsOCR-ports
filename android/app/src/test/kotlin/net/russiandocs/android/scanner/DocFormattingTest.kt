@@ -1,8 +1,11 @@
 package net.russiandocs.android.scanner
 
+import net.russiandocs.docproc.pipeline.LinkedDocuments
 import net.russiandocs.docproc.pipeline.QualityGateReason
 import net.russiandocs.docproc.pipeline.QualityGateResult
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
@@ -100,5 +103,149 @@ class DocFormattingTest {
         }
         sharp.flip()
         assertEquals(LivePreviewHint.READY, analyzePreviewYPlane(sharp, w, h, w, 1))
+    }
+
+    @Test
+    fun linkedDocTitlesLabelsAndTabNames() {
+        assertEquals("Паспорт РФ (2011)", DocFormatting.linkedDocTitle("INTPASSPORT_2011", null))
+        assertEquals("Паспорт РФ (2011) + прописка", DocFormatting.linkedDocTitle("INTPASSPORT_2011", "INTPASSPORTADDR_ALL"))
+        assertEquals("Паспорт РФ (2011) + прописка", DocFormatting.linkedDocTitle("INTPASSPORTADDR_ALL", "INTPASSPORT_2011"))
+        assertEquals("Водительское (2020) · обе стороны", DocFormatting.linkedDocTitle("DL_2020", "DLBACK_ALL"))
+        assertEquals("СТС (2019) · обе стороны", DocFormatting.linkedDocTitle("STS_2019", "STSBACK_2019"))
+
+        assertEquals("+ Добавить прописку", DocFormatting.addCompanionButtonLabel("INTPASSPORT_2011"))
+        assertEquals("+ Добавить разворот паспорта", DocFormatting.addCompanionButtonLabel("INTPASSPORTADDR_ALL"))
+        assertEquals("+ Добавить оборот ВУ", DocFormatting.addCompanionButtonLabel("DL_2020"))
+        assertEquals("+ Добавить оборот СТС", DocFormatting.addCompanionButtonLabel("STS_2019"))
+        assertNull(DocFormatting.addCompanionButtonLabel("SNILS_1996"))
+
+        assertEquals("прописка", DocFormatting.expectedCompanionLabel("INTPASSPORT_2011"))
+        assertEquals("оборот ВУ", DocFormatting.expectedCompanionLabel("DL_2020"))
+        assertEquals("оборот СТС", DocFormatting.expectedCompanionLabel("STS_2019"))
+        assertNull(DocFormatting.expectedCompanionLabel("SNILS_1996"))
+
+        assertEquals("Разворот", DocFormatting.sideTabLabel("INTPASSPORT_2011"))
+        assertEquals("Прописка", DocFormatting.sideTabLabel("INTPASSPORTADDR_ALL"))
+        assertEquals("Лицевая", DocFormatting.sideTabLabel("DL_2020"))
+        assertEquals("Оборот", DocFormatting.sideTabLabel("DLBACK_ALL"))
+        assertEquals("Лицевая", DocFormatting.sideTabLabel("STS_2019"))
+        assertEquals("Оборот", DocFormatting.sideTabLabel("STSBACK_2019"))
+    }
+
+    @Test
+    fun buildQualityChipsDedupsAcrossBothSides() {
+        val gateA = QualityGateResult(
+            status = "warn",
+            mode = "warn",
+            stopped = false,
+            reasons = listOf(
+                QualityGateReason("blur", "warn", 0.35, 0.22),
+                QualityGateReason("glare", "warn", 0.78, 0.72),
+            ),
+            metrics = emptyMap(),
+        )
+        val gateB = QualityGateResult(
+            status = "reject",
+            mode = "warn",
+            stopped = false,
+            reasons = listOf(
+                QualityGateReason("glare", "reject", 0.90, 0.72),
+                QualityGateReason("too_dark", "warn", 55.0, 85.0),
+                QualityGateReason("print_spoofing", "warn", 0.50, 0.90),
+            ),
+            metrics = emptyMap(),
+        )
+        assertEquals(
+            listOf(
+                QualityChipData("Размытие", ok = false),
+                QualityChipData("Блик", ok = false),
+                QualityChipData("Темно", ok = false),
+            ),
+            DocFormatting.buildQualityChips(gateA, gateB),
+        )
+    }
+
+    @Test
+    fun linkedDocumentsMergeAndPassportRegistrationExport() {
+        assertTrue(LinkedDocuments.canLink("INTPASSPORT_2011", "INTPASSPORTADDR_ALL"))
+        assertFalse(LinkedDocuments.canLink("INTPASSPORT_2011", "STSBACK_2019"))
+
+        val merged = LinkedDocuments.mergeMaps(
+            primaryDocType = "INTPASSPORTADDR_ALL",
+            primaryFields = mapOf(
+                "Address" to "г. Санкт-Петербург, Невский пр.",
+                "House_number" to "28",
+                "Reg_date" to "03.04.2022",
+                "Issue_organization_ru" to "ОВМ УМВД ПО ЦЕНТРАЛЬНОМУ РАЙОНУ",
+                "Issue_organisation_code" to "780-010",
+            ),
+            secondaryDocType = "INTPASSPORT_2011",
+            secondaryFields = mapOf(
+                "Last_name_ru" to "СОКОЛОВА",
+                "First_name_ru" to "АННА",
+                "Licence_number" to "4011 654321",
+                "Issue_organization_ru" to "ГУ МВД ПО Г. САНКТ-ПЕТЕРБУРГУ",
+                "Issue_organisation_code" to "780-001",
+            ),
+        )
+
+        assertEquals("INTPASSPORT_2011", merged.primaryDocType)
+        assertEquals("INTPASSPORTADDR_ALL", merged.secondaryDocType)
+        assertEquals("ГУ МВД ПО Г. САНКТ-ПЕТЕРБУРГУ", merged.fields["Issue_organization_ru"])
+        assertEquals("780-001", merged.fields["Issue_organisation_code"])
+        assertEquals("ОВМ УМВД ПО ЦЕНТРАЛЬНОМУ РАЙОНУ", merged.fields["Reg_organization_ru"])
+        assertEquals("780-010", merged.fields["Reg_organisation_code"])
+
+        val formatted = DocFormatting.buildFormattedText(
+            docType = merged.primaryDocType,
+            fields = merged.fields,
+            linkedDocType = merged.secondaryDocType,
+        )
+        assertTrue(formatted.startsWith("Паспорт РФ (2011) + прописка"))
+        assertTrue(formatted.contains("Орган регистрации: ОВМ УМВД ПО ЦЕНТРАЛЬНОМУ РАЙОНУ"))
+        assertTrue(formatted.contains("Код органа регистрации: 780-010"))
+
+        val json = DocFormatting.buildJsonExport(
+            docType = merged.primaryDocType,
+            fields = merged.fields,
+            linkedDocType = merged.secondaryDocType,
+            licenceNumberMatch = merged.licenceNumberMatch,
+        )
+        assertTrue(json.contains("\"linked_doc_type\": \"INTPASSPORTADDR_ALL\""))
+        assertTrue(json.contains("\"licence_number_match\": \"not_applicable\""))
+
+        val presets = DocFormatting.buildCopyPresets(
+            docType = merged.primaryDocType,
+            fields = merged.fields,
+            normalizedDates = merged.normalized,
+            linkedDocType = merged.secondaryDocType,
+            licenceNumberMatch = merged.licenceNumberMatch,
+        )
+        val addrPreset = presets.firstOrNull { it.id == "full_addr" }
+        assertEquals("г. Санкт-Петербург, Невский пр., д. 28", addrPreset?.text)
+        val regCodePreset = presets.firstOrNull { it.id == "reg_code" }
+        assertEquals("780-010", regCodePreset?.text)
+        val jsonPreset = presets.firstOrNull { it.id == "json" }
+        assertTrue(jsonPreset?.text?.contains("\"linked_doc_type\": \"INTPASSPORTADDR_ALL\"") == true)
+    }
+
+    @Test
+    fun stsLinkedLicenceMatchAndLeasingInExport() {
+        val merged = LinkedDocuments.mergeMaps(
+            primaryDocType = "STS_2019",
+            primaryFields = mapOf("Licence_number" to "99 АК 111222"),
+            secondaryDocType = "STSBACK_2019",
+            secondaryFields = mapOf("Licence_number" to "99AK-111222"),
+            secondaryLeasing = mapOf("leasing" to true),
+        )
+        assertEquals(LinkedDocuments.MATCH_MATCHED, merged.licenceNumberMatch)
+        assertEquals(true, merged.leasing?.get("leasing"))
+        val json = DocFormatting.buildJsonExport(
+            docType = merged.primaryDocType,
+            fields = merged.fields,
+            linkedDocType = merged.secondaryDocType,
+            licenceNumberMatch = merged.licenceNumberMatch,
+        )
+        assertTrue(json.contains("\"licence_number_match\": \"matched\""))
     }
 }

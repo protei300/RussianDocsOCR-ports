@@ -33,6 +33,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Badge
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -96,9 +97,23 @@ import net.russiandocs.android.engine.PerformanceProfile
 import net.russiandocs.android.engine.ResolvedRuntimeProfile
 import net.russiandocs.docproc.pipeline.FieldChecks
 import net.russiandocs.docproc.pipeline.FieldVerdict
+import net.russiandocs.docproc.pipeline.LinkedDocuments
 import net.russiandocs.docproc.pipeline.QualityGateResult
 import net.russiandocs.docproc.registration.ReadStampEntry
 import java.util.Locale
+
+data class LinkedSideInfo(
+    val docType: String,
+    val confidence: Double,
+    val previewBitmap: Bitmap?,
+    val qualityGate: QualityGateResult? = null,
+    val licenceNumberMatch: String = LinkedDocuments.MATCH_NOT_APPLICABLE,
+)
+
+data class LinkingContext(
+    val baseDocType: String,
+    val expectedCompanionLabel: String,
+)
 
 data class ScanSuccessState(
     val docType: String,
@@ -111,6 +126,7 @@ data class ScanSuccessState(
     val leasingDetected: Boolean,
     val stamps: List<ReadStampEntry> = emptyList(),
     val previewBitmap: Bitmap?,
+    val linkedSide: LinkedSideInfo? = null,
     val runMs: Double,
     val peakPssMb: Double,
     val extractedMb: Double,
@@ -206,6 +222,8 @@ fun ScanHomeScreen(
     cameraController: CameraCaptureController,
     resolvedProfile: ResolvedRuntimeProfile,
     showDemoButton: Boolean,
+    linkingContext: LinkingContext? = null,
+    onCancelLinking: () -> Unit = {},
     onRequestCameraPermission: () -> Unit,
     onPhotoCaptured: (ByteArray) -> Unit,
     onCameraError: (String) -> Unit,
@@ -221,6 +239,38 @@ fun ScanHomeScreen(
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (linkingContext != null) {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.25f)),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Добавление стороны: ${DocFormatting.docTitle(linkingContext.baseDocType)} → ${linkingContext.expectedCompanionLabel}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onCancelLinking,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text("Отмена", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
         DocumentCameraCard(
             hasCameraPermission = hasCameraPermission,
             isCapturing = isCapturing,
@@ -403,19 +453,43 @@ fun ResultScreen(
     onEditField: (key: String, currentValue: String) -> Unit,
     onShareAll: (String) -> Unit,
     onNewScan: () -> Unit,
+    onAddLinkedSideCamera: () -> Unit = {},
+    onAddLinkedSideGallery: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val dark = isSystemInDarkTheme()
     val sortedKeys = remember(data.fields) { DocFormatting.sortFieldKeys(data.fields.keys) }
-    val presets = remember(data.docType, data.fields, data.normalizedDates) {
-        DocFormatting.buildCopyPresets(data.docType, data.fields, data.normalizedDates)
+    val presets = remember(data.docType, data.linkedSide?.docType, data.linkedSide?.licenceNumberMatch, data.fields, data.normalizedDates) {
+        DocFormatting.buildCopyPresets(
+            docType = data.docType,
+            fields = data.fields,
+            normalizedDates = data.normalizedDates,
+            linkedDocType = data.linkedSide?.docType,
+            licenceNumberMatch = data.linkedSide?.licenceNumberMatch,
+        )
     }
-    val qualityChips = remember(data.qualityGate) { DocFormatting.buildQualityChips(data.qualityGate) }
-    val allFormatted = remember(data.docType, data.fields) {
-        DocFormatting.buildFormattedText(data.docType, data.fields)
+    val qualityChips = remember(data.qualityGate, data.linkedSide?.qualityGate) {
+        DocFormatting.buildQualityChips(data.qualityGate, data.linkedSide?.qualityGate)
+    }
+    val allFormatted = remember(data.docType, data.linkedSide?.docType, data.fields) {
+        DocFormatting.buildFormattedText(data.docType, data.fields, data.linkedSide?.docType)
+    }
+    val companionButtonLabel = remember(data.docType, data.linkedSide) {
+        if (data.linkedSide == null) DocFormatting.addCompanionButtonLabel(data.docType) else null
     }
     var showPreview by remember { mutableStateOf(true) }
     var showZoomDialog by remember { mutableStateOf(false) }
+    var selectedSideIndex by remember(data.docType, data.linkedSide?.docType) { mutableStateOf(0) }
+
+    val primaryBmp = data.previewBitmap?.takeUnless { it.isRecycled }
+    val secondaryBmp = data.linkedSide?.previewBitmap?.takeUnless { it.isRecycled }
+    val hasAnyPreview = primaryBmp != null || secondaryBmp != null
+    val hasBothPreviews = primaryBmp != null && secondaryBmp != null
+    val activePreviewBmp = when {
+        selectedSideIndex == 1 && secondaryBmp != null -> secondaryBmp
+        primaryBmp != null -> primaryBmp
+        else -> secondaryBmp
+    }
 
     val verifiedCount = data.fieldChecks.values.count { it.status == FieldChecks.VERIFIED }
     val mismatchCount = data.fieldChecks.values.count { it.status == FieldChecks.MISMATCH }
@@ -444,7 +518,7 @@ fun ResultScreen(
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = DocFormatting.docTitle(data.docType),
+                                    text = DocFormatting.linkedDocTitle(data.docType, data.linkedSide?.docType),
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.Bold,
                                 )
@@ -459,7 +533,7 @@ fun ResultScreen(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (data.previewBitmap != null && !data.previewBitmap.isRecycled) {
+                            if (hasAnyPreview) {
                                 IconButton(onClick = { showPreview = !showPreview }) {
                                     Icon(
                                         imageVector = if (showPreview) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
@@ -469,12 +543,31 @@ fun ResultScreen(
                             }
                         }
 
-                        if (qualityChips.isNotEmpty() || data.leasingDetected) {
+                        if (data.linkedSide != null || qualityChips.isNotEmpty() || data.leasingDetected) {
                             Spacer(Modifier.height(10.dp))
                             FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
+                                if (data.linkedSide != null) {
+                                    StatusPill(
+                                        text = "2 стороны связаны",
+                                        ok = true,
+                                        dark = dark,
+                                    )
+                                    when (data.linkedSide.licenceNumberMatch) {
+                                        LinkedDocuments.MATCH_MATCHED -> StatusPill(
+                                            text = "Номер совпал",
+                                            ok = true,
+                                            dark = dark,
+                                        )
+                                        LinkedDocuments.MATCH_MISMATCH -> StatusPill(
+                                            text = "Номер не совпал",
+                                            ok = false,
+                                            dark = dark,
+                                        )
+                                    }
+                                }
                                 for (chip in qualityChips) {
                                     StatusPill(
                                         text = chip.label,
@@ -492,10 +585,32 @@ fun ResultScreen(
                             }
                         }
 
-                        AnimatedVisibility(visible = showPreview && data.previewBitmap != null && !data.previewBitmap.isRecycled) {
-                            data.previewBitmap?.let { bmp ->
+                        AnimatedVisibility(visible = showPreview && activePreviewBmp != null) {
+                            activePreviewBmp?.let { bmp ->
                                 Column {
                                     Spacer(Modifier.height(12.dp))
+                                    val linkedSideInfo = data.linkedSide
+                                    if (hasBothPreviews && linkedSideInfo != null) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(bottom = 8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            SideTogglePill(
+                                                label = DocFormatting.sideTabLabel(data.docType),
+                                                selected = selectedSideIndex == 0,
+                                                onClick = { selectedSideIndex = 0 },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            SideTogglePill(
+                                                label = DocFormatting.sideTabLabel(linkedSideInfo.docType),
+                                                selected = selectedSideIndex == 1,
+                                                onClick = { selectedSideIndex = 1 },
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                        }
+                                    }
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -549,6 +664,52 @@ fun ResultScreen(
                                 fontFamily = FontFamily.Monospace,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                    }
+                }
+            }
+
+            // 1b. Companion side CTA card
+            if (companionButtonLabel != null) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.2f)),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FilledTonalButton(
+                                onClick = onAddLinkedSideCamera,
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(12.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = companionButtonLabel.removePrefix("+ ").trim(),
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            IconButton(onClick = onAddLinkedSideGallery) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhotoLibrary,
+                                    contentDescription = "Добавить сторону из галереи",
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
                         }
                     }
                 }
@@ -643,7 +804,7 @@ fun ResultScreen(
                     verdictStatus = verdict?.status,
                     verdictBadge = verdictInfo?.first,
                     verdictHint = verdictInfo?.second,
-                    isMonospace = key == "MRZ" || key == "VIN" || key == "Licence_number" || key == "Issue_organisation_code",
+                    isMonospace = key == "MRZ" || key == "VIN" || key == "Licence_number" || key == "Issue_organisation_code" || key == "Reg_organisation_code",
                     isMrzBlock = key == "MRZ",
                     dark = dark,
                     onCopy = { onCopyText(label, value) },
@@ -703,7 +864,7 @@ fun ResultScreen(
         }
     }
 
-    if (showZoomDialog && data.previewBitmap != null && !data.previewBitmap.isRecycled) {
+    if (showZoomDialog && activePreviewBmp != null && !activePreviewBmp.isRecycled) {
         Dialog(
             onDismissRequest = { showZoomDialog = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -716,7 +877,7 @@ fun ResultScreen(
                     .padding(16.dp),
             ) {
                 Image(
-                    bitmap = data.previewBitmap.asImageBitmap(),
+                    bitmap = activePreviewBmp.asImageBitmap(),
                     contentDescription = "Скан документа крупно",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize(),
@@ -731,6 +892,36 @@ fun ResultScreen(
                     Icon(Icons.Rounded.Close, contentDescription = "Закрыть", tint = Color.White)
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SideTogglePill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(50),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+        border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)) else null,
+        modifier = modifier,
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }

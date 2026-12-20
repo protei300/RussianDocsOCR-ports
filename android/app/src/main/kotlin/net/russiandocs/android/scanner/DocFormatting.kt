@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import net.russiandocs.docproc.pipeline.FieldChecks
 import net.russiandocs.docproc.pipeline.FieldVerdict
+import net.russiandocs.docproc.pipeline.LinkedDocuments
 import net.russiandocs.docproc.pipeline.QualityGateResult
 
 data class CopyPreset(
@@ -122,6 +123,8 @@ object DocFormatting {
         "House_number" to "Дом",
         "Korp_number" to "Корпус / строение",
         "Apartment_number" to "Квартира",
+        "Reg_organization_ru" to "Орган регистрации",
+        "Reg_organisation_code" to "Код органа регистрации",
         "Stamp_date" to "Дата штампа",
         "Stamp_addr_line" to "Адрес",
         "Stamp_house" to "Дом",
@@ -159,6 +162,7 @@ object DocFormatting {
         "Engine_power", "Eco_class", "Max_mass", "Curb_mass", "PTS_number",
         "Type_approval", "Special_marks",
         "Address", "Reg_date", "House_number", "Korp_number", "Apartment_number",
+        "Reg_organization_ru", "Reg_organisation_code",
         "Act_number", "Act_date",
         "Father_last_name_ru", "Father_first_middle_ru", "Father_birth_date",
         "Mother_last_name_ru", "Mother_first_middle_ru", "Mother_birth_date",
@@ -168,6 +172,55 @@ object DocFormatting {
     private val prettyJson = Json { prettyPrint = true }
 
     fun docTitle(docType: String): String = DOC_TITLES[docType] ?: docType
+
+    private fun extractDocYear(docType: String): String? {
+        val suffix = docType.substringAfterLast('_', missingDelimiterValue = "")
+        return suffix.takeIf { it.length == 4 && it.all(Char::isDigit) }
+    }
+
+    fun linkedDocTitle(primaryDocType: String, secondaryDocType: String? = null): String {
+        if (secondaryDocType.isNullOrBlank()) return docTitle(primaryDocType)
+        val swap = !LinkedDocuments.isPrimarySide(primaryDocType) && LinkedDocuments.isPrimarySide(secondaryDocType)
+        val pDoc = if (swap) secondaryDocType else primaryDocType
+        val sDoc = if (swap) primaryDocType else secondaryDocType
+        val pFamily = LinkedDocuments.docSideFamily(pDoc)
+        val sFamily = LinkedDocuments.docSideFamily(sDoc)
+        val yearSuffix = extractDocYear(pDoc)?.let { " ($it)" }.orEmpty()
+        return when {
+            pFamily == "INTPASSPORT" && sFamily == "INTPASSPORTADDR" -> "${docTitle(pDoc)} + прописка"
+            pFamily == "DL" && sFamily == "DLBACK" -> "Водительское$yearSuffix · обе стороны"
+            pFamily == "STS" && sFamily == "STSBACK" -> "СТС$yearSuffix · обе стороны"
+            else -> "${docTitle(pDoc)} + ${docTitle(sDoc)}"
+        }
+    }
+
+    fun expectedCompanionLabel(docType: String): String? = when (LinkedDocuments.docSideFamily(docType)) {
+        "INTPASSPORT" -> "прописка"
+        "INTPASSPORTADDR" -> "разворот паспорта"
+        "DL" -> "оборот ВУ"
+        "DLBACK" -> "лицевая ВУ"
+        "STS" -> "оборот СТС"
+        "STSBACK" -> "лицевая СТС"
+        else -> null
+    }
+
+    fun addCompanionButtonLabel(docType: String): String? = when (LinkedDocuments.docSideFamily(docType)) {
+        "INTPASSPORT" -> "+ Добавить прописку"
+        "INTPASSPORTADDR" -> "+ Добавить разворот паспорта"
+        "DL" -> "+ Добавить оборот ВУ"
+        "DLBACK" -> "+ Добавить лицевую ВУ"
+        "STS" -> "+ Добавить оборот СТС"
+        "STSBACK" -> "+ Добавить лицевую СТС"
+        else -> null
+    }
+
+    fun sideTabLabel(docType: String): String = when (LinkedDocuments.docSideFamily(docType)) {
+        "INTPASSPORT" -> "Разворот"
+        "INTPASSPORTADDR" -> "Прописка"
+        "DL", "STS" -> "Лицевая"
+        "DLBACK", "STSBACK" -> "Оборот"
+        else -> docTitle(docType)
+    }
 
     fun fieldLabel(key: String, docType: String): String {
         if (key == "Licence_number") {
@@ -190,26 +243,32 @@ object DocFormatting {
 
     /**
      * Maps calibrated Layer B [QualityGateResult] `warn`/`reject` reasons to concise Russian pills.
+     * Merges and deduplicates chips across both primary and optional linked secondary side.
      * Ignores info-only reasons (e.g. `doc_clipped`) and never emits legacy Print/LCD spoofing pills.
      */
-    fun buildQualityChips(qualityGate: QualityGateResult?): List<QualityChipData> {
-        if (qualityGate == null || qualityGate.status == "pass") return emptyList()
+    fun buildQualityChips(
+        qualityGate: QualityGateResult?,
+        secondaryGate: QualityGateResult? = null,
+    ): List<QualityChipData> {
         val seen = LinkedHashSet<String>()
         val chips = ArrayList<QualityChipData>()
-        for (reason in qualityGate.reasons) {
-            if (reason.severity != "warn" && reason.severity != "reject") continue
-            val label = when (reason.code) {
-                "blur" -> "Размытие"
-                "glare" -> "Блик"
-                "doc_too_small" -> "Малый размер"
-                "too_dark" -> "Темно"
-                "too_bright" -> "Засвет"
-                "low_contrast" -> "Низкий контраст"
-                "extreme_perspective" -> "Сильный наклон"
-                else -> null
-            } ?: continue
-            if (seen.add(label)) {
-                chips += QualityChipData(label = label, ok = false)
+        for (gate in listOfNotNull(qualityGate, secondaryGate)) {
+            if (gate.status == "pass") continue
+            for (reason in gate.reasons) {
+                if (reason.severity != "warn" && reason.severity != "reject") continue
+                val label = when (reason.code) {
+                    "blur" -> "Размытие"
+                    "glare" -> "Блик"
+                    "doc_too_small" -> "Малый размер"
+                    "too_dark" -> "Темно"
+                    "too_bright" -> "Засвет"
+                    "low_contrast" -> "Низкий контраст"
+                    "extreme_perspective" -> "Сильный наклон"
+                    else -> null
+                } ?: continue
+                if (seen.add(label)) {
+                    chips += QualityChipData(label = label, ok = false)
+                }
             }
         }
         return chips
@@ -241,9 +300,13 @@ object DocFormatting {
         }
     }
 
-    fun buildFormattedText(docType: String, fields: Map<String, String>): String {
+    fun buildFormattedText(
+        docType: String,
+        fields: Map<String, String>,
+        linkedDocType: String? = null,
+    ): String {
         val sb = StringBuilder()
-        sb.appendLine(docTitle(docType))
+        sb.appendLine(linkedDocTitle(docType, linkedDocType))
         for (k in sortFieldKeys(fields.keys)) {
             val v = fields[k]?.trim().orEmpty()
             if (v.isEmpty()) continue
@@ -252,9 +315,27 @@ object DocFormatting {
         return sb.toString().trim()
     }
 
-    fun buildJsonText(docType: String, fields: Map<String, String>): String {
+    fun buildJsonText(
+        docType: String,
+        fields: Map<String, String>,
+        linkedDocType: String? = null,
+        licenceNumberMatch: String? = null,
+    ): String = buildJsonExport(docType, fields, linkedDocType, licenceNumberMatch)
+
+    fun buildJsonExport(
+        docType: String,
+        fields: Map<String, String>,
+        linkedDocType: String? = null,
+        licenceNumberMatch: String? = null,
+    ): String {
         val content = LinkedHashMap<String, JsonPrimitive>()
         content["doc_type"] = JsonPrimitive(docType)
+        if (!linkedDocType.isNullOrBlank()) {
+            content["linked_doc_type"] = JsonPrimitive(linkedDocType)
+            if (!licenceNumberMatch.isNullOrBlank()) {
+                content["licence_number_match"] = JsonPrimitive(licenceNumberMatch)
+            }
+        }
         for (k in sortFieldKeys(fields.keys)) {
             val v = fields[k] ?: continue
             content[k] = JsonPrimitive(v)
@@ -266,6 +347,8 @@ object DocFormatting {
         docType: String,
         fields: Map<String, String>,
         normalizedDates: Map<String, String>,
+        linkedDocType: String? = null,
+        licenceNumberMatch: String? = null,
     ): List<CopyPreset> {
         val presets = mutableListOf<CopyPreset>()
 
@@ -346,7 +429,9 @@ object DocFormatting {
             }
         }
 
-        if (docType.startsWith("INTPASSPORTADDR")) {
+        val isAddrStandalone = docType.startsWith("INTPASSPORTADDR")
+        val hasLinkedAddr = linkedDocType?.startsWith("INTPASSPORTADDR") == true
+        if (isAddrStandalone || hasLinkedAddr) {
             val fullAddr = listOfNotNull(
                 fields["Address"]?.replace('\n', ' ')?.trim()?.takeIf { it.isNotEmpty() },
                 fields["House_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let { "д. $it" },
@@ -356,18 +441,19 @@ object DocFormatting {
             if (fullAddr.isNotEmpty()) {
                 presets += CopyPreset("full_addr", "Полный адрес", fullAddr)
             }
-            fields["Reg_date"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            (normalizedDates["Reg_date"] ?: fields["Reg_date"])?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 presets += CopyPreset("reg_date", "Дата регистрации", it)
             }
-            fields["Issue_organisation_code"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+            val regCode = if (isAddrStandalone) fields["Issue_organisation_code"] else fields["Reg_organisation_code"]
+            regCode?.trim()?.takeIf { it.isNotEmpty() }?.let {
                 presets += CopyPreset("reg_code", "Код подразделения", it)
             }
         }
 
-        val allText = buildFormattedText(docType, fields)
+        val allText = buildFormattedText(docType, fields, linkedDocType)
         if (allText.isNotEmpty()) {
             presets += CopyPreset("all", "Всё текстом", allText)
-            presets += CopyPreset("json", "JSON", buildJsonText(docType, fields))
+            presets += CopyPreset("json", "JSON", buildJsonExport(docType, fields, linkedDocType, licenceNumberMatch))
         }
         return presets
     }
