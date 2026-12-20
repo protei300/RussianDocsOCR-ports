@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import net.russiandocs.docproc.pipeline.FieldChecks
 import net.russiandocs.docproc.pipeline.FieldVerdict
+import net.russiandocs.docproc.pipeline.QualityGateResult
 
 data class CopyPreset(
     val id: String,
@@ -188,11 +189,33 @@ object DocFormatting {
     }
 
     /**
-     * Stage A (2026-12-19 quality gates audit): legacy `models-v4` single-frame classifiers
-     * (`Blur` threshold 0.90 -> 23% FP, `Glare` 1-tile -> 13% FP, `Print`/`LCD` 224x224 -> 16-20% FP)
-     * are no longer surfaced directly as user-facing warning pills. Calibrated physical quality
-     * pills will be wired here once the deterministic Early Gate is ported in Stage D.
+     * Maps calibrated Layer B [QualityGateResult] `warn`/`reject` reasons to concise Russian pills.
+     * Ignores info-only reasons (e.g. `doc_clipped`) and never emits legacy Print/LCD spoofing pills.
      */
+    fun buildQualityChips(qualityGate: QualityGateResult?): List<QualityChipData> {
+        if (qualityGate == null || qualityGate.status == "pass") return emptyList()
+        val seen = LinkedHashSet<String>()
+        val chips = ArrayList<QualityChipData>()
+        for (reason in qualityGate.reasons) {
+            if (reason.severity != "warn" && reason.severity != "reject") continue
+            val label = when (reason.code) {
+                "blur" -> "Размытие"
+                "glare" -> "Блик"
+                "doc_too_small" -> "Малый размер"
+                "too_dark" -> "Темно"
+                "too_bright" -> "Засвет"
+                "low_contrast" -> "Низкий контраст"
+                "extreme_perspective" -> "Сильный наклон"
+                else -> null
+            } ?: continue
+            if (seen.add(label)) {
+                chips += QualityChipData(label = label, ok = false)
+            }
+        }
+        return chips
+    }
+
+    /** Legacy map overload retained for backward compatibility; never surfaces uncalibrated models-v4 flags. */
     fun buildQualityChips(quality: Map<String, String>): List<QualityChipData> = emptyList()
 
     fun verdictSummary(verdict: FieldVerdict?, fieldKey: String = ""): Pair<String, String?>? {

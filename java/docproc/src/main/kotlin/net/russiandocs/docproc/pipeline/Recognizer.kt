@@ -30,6 +30,8 @@ import net.russiandocs.docproc.modules.Glare
 import net.russiandocs.docproc.modules.AddressLinesDetector
 import net.russiandocs.docproc.modules.AddressTextKindClassifier
 import net.russiandocs.docproc.modules.OcrEngine
+import net.russiandocs.docproc.modules.QualityNet
+import net.russiandocs.docproc.modules.QualityNetResult
 import net.russiandocs.docproc.modules.RegistrationStamps
 import net.russiandocs.docproc.modules.PageRegistrar
 import net.russiandocs.docproc.modules.PageRegistration
@@ -128,6 +130,8 @@ public data class RunOptions(
      * CLI release as before.
      */
     val wipeImages: Boolean = false,
+    /** Layer B QualityGate mode: `"warn"` (default), `"reject"`, or `"off"`. */
+    val qualityGateMode: String = QualityGate.DEFAULT_MODE,
 )
 
 /**
@@ -163,6 +167,10 @@ public class Results : AutoCloseable {
      * for the spoofing checks, and DocConf a number rendered as text until it reaches the wire.
      */
     public var quality: Map<String, String> = emptyMap()
+        internal set
+
+    /** Calibrated Layer B document suitability verdict (QualityNet v2 + photometry / physics fallback). */
+    public var qualityGate: QualityGateResult? = null
         internal set
 
     /** The joined OCR values, field name to text. */
@@ -384,6 +392,8 @@ public class Recognizer(
     private var _blur: Blur? = null
     private var _printSpoofing: Spoofing? = null
     private var _lcdSpoofing: Spoofing? = null
+    private var _qualityNet: QualityNet? = null
+    private var _qualityNetChecked: Boolean = false
     private var _docDetector: DocDetector? = null
     private var _textFields: TextFieldsDetector? = null
     private var _migrationFields: TextFieldsDetector? = null
@@ -408,6 +418,8 @@ public class Recognizer(
         val dir = runCatching { File(ModelPaths.resolve(root, paths, module), "ONNX") }.getOrNull() ?: return false
         return File(dir, "model.json").isFile && File(dir, "model.onnx").isFile
     }
+
+    private fun hasLegacyQualityModels(): Boolean = QUALITY_KEYS.all { hasModuleFiles(it) }
 
     private fun docTypeAngles(): DocTypeAngles =
         _docTypeAngles ?: DocTypeAngles(root, paths, device, intraOpThreads).also { _docTypeAngles = it }
@@ -553,6 +565,22 @@ public class Recognizer(
         return block(_documentDetector)
     }
 
+    private inline fun <T> withQualityNet(block: (QualityNet?) -> T): T {
+        if (sessionPolicy == SessionPolicy.STAGED) {
+            val qn = QualityNet.openOrNull(root, paths, device, intraOpThreads)
+            return try {
+                block(qn)
+            } finally {
+                qn?.close()
+            }
+        }
+        if (!_qualityNetChecked) {
+            _qualityNetChecked = true
+            _qualityNet = QualityNet.openOrNull(root, paths, device, intraOpThreads)
+        }
+        return block(_qualityNet)
+    }
+
     private inline fun <T> withDocDetector(block: (DocDetector) -> T): T {
         if (sessionPolicy == SessionPolicy.STAGED) {
             val det = DocDetector(root, paths, device, intraOpThreads)
@@ -586,10 +614,14 @@ public class Recognizer(
                 _documentDetector = DocumentDetector.openOrNull(root, paths, device, intraOpThreads)
             }
             docTypeAngles()
-            glare()
-            blur()
-            printSpoofing()
-            lcdSpoofing()
+            if (hasLegacyQualityModels()) {
+                glare()
+                blur()
+                printSpoofing()
+                lcdSpoofing()
+            }
+            _qualityNetChecked = true
+            _qualityNet = QualityNet.openOrNull(root, paths, device, intraOpThreads)
             _docDetector = DocDetector(root, paths, device, intraOpThreads)
             _textFields = TextFieldsDetector(root, paths, device, intraOpThreads)
             migrationFieldsOrNull()
@@ -699,6 +731,7 @@ public class Recognizer(
         results: Results,
     ): Results {
         try {
+            val gateMode = QualityGate.normalizeMode(options.qualityGateMode)
             val crop = if (index != null) documentCrop(frame, documents[index].box) else null
 
             // Two steps rather than one, because the reference's `_prepare_image` is two and the second
@@ -887,6 +920,26 @@ public class Recognizer(
             }
 
             results.canvas = deskewed
+
+            // ---- Layer B: QualityNet v2 + QualityGate (post-deskew, pre-TextFields) -----------
+            if (gateMode != "off") {
+                val qnResult: QualityNetResult? = withQualityNet { it?.predict(deskewed) }
+                val gate = QualityGate.evaluate(
+                    docImg = deskewed,
+                    frameShape = frame.height to frame.width,
+                    documentBox = results.documentBox,
+                    segm = effectiveSegments,
+                    preBordersGeom = preBordersGeometry,
+                    docConf = meta.docTypeConfidence,
+                    qualityNet = qnResult,
+                    mode = gateMode,
+                )
+                results.qualityGate = gate
+                if (gate.stopped) {
+                    finaliseTimings(results.timings)
+                    return results
+                }
+            }
 
             // ---- stage: fields.bbox -----------------------------------------------------------
             val ocrOptions = OcrOptions.forDocType(meta.docType)
@@ -1207,6 +1260,15 @@ public class Recognizer(
         docConfidence: Double,
         timings: MutableMap<String, Double>,
     ): Map<String, String> {
+        if (!hasLegacyQualityModels()) {
+            timings[TIMING_QUALITY_AND_BORDERS] = 0.0
+            timings[TIMING_GLARE] = 0.0
+            timings[TIMING_BLUR] = 0.0
+            timings[TIMING_PRINT_SPOOFING] = 0.0
+            timings[TIMING_LCD_SPOOFING] = 0.0
+            return linkedMapOf("DocConf" to docConfidence.toString())
+        }
+
         val groupStart = System.nanoTime()
 
         // Share the 896x512 resize + RGB->BGR flip + 28-tile packing between Glare and Blur
@@ -1651,7 +1713,7 @@ public class Recognizer(
         // memory in how long it takes to notice.
         val failures = mutableListOf<Throwable>()
         for (closeable in listOfNotNull(
-            _documentDetector, _docTypeAngles, _glare, _blur, _printSpoofing, _lcdSpoofing, _docDetector,
+            _documentDetector, _docTypeAngles, _glare, _blur, _printSpoofing, _lcdSpoofing, _qualityNet, _docDetector,
             _textFields, _migrationFields, _words, _addressLines, _addressTextKind, _registrationStamps,
             _cyrillic, _latin, _pageRegistrar,
         ) + cardRegistrars.values.filterNotNull()) {

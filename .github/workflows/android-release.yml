@@ -104,6 +104,19 @@ jobs:
         working-directory: reference
         run: python scripts/fetch_models.py --jobs 8
 
+      - name: Ensure QualityNet v2 weights (models-v20)
+        run: |
+          QN_DIR="reference/document_processing/models/QualityNet/ONNX"
+          mkdir -p "$QN_DIR"
+          if [ ! -f "$QN_DIR/model.onnx" ]; then
+            curl -fsSL -o "$QN_DIR/model.onnx" "https://github.com/protei300/RussianDocsOCR/releases/download/models-v20/QualityNet__ONNX__model.1931c35e2393.onnx"
+            echo "1931c35e2393db17f1439cfeed6710501d61466d503280b16a7f815f1f7ea25c  $QN_DIR/model.onnx" | sha256sum -c -
+          fi
+          if [ ! -f "$QN_DIR/model.json" ]; then
+            curl -fsSL -o "$QN_DIR/model.json" "https://github.com/protei300/RussianDocsOCR/releases/download/models-v20/QualityNet__ONNX__model.a5216a7d8044.json"
+            echo "a5216a7d8044c6446ebd7895073a528f83b082e146824b11612bc797c2dceac1  $QN_DIR/model.json" | sha256sum -c -
+          fi
+
       - name: Decode release keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -165,10 +178,11 @@ jobs:
           import sys, zipfile
           apk = sys.argv[1]
           expected_models = [
-              "Blur", "Borders", "DocDetect", "DocTypeAngles", "Glare", "LCDSpoofing",
+              "Borders", "DocDetect", "DocTypeAngles",
               "OCR/cyrillic_accurate", "OCR/latin_accurate", "OCR/stamp_v4",
-              "PrintSpoofing", "RegistrationStamps", "StampFields", "TextFields", "Words",
+              "QualityNet", "RegistrationStamps", "StampFields", "TextFields", "Words",
           ]
+          retired_models = ["Blur", "Glare", "LCDSpoofing", "PrintSpoofing"]
           with zipfile.ZipFile(apk) as zf:
               infos = {i.filename: i for i in zf.infolist()}
               for m in expected_models:
@@ -176,12 +190,15 @@ jobs:
                   assert p in infos, f"Missing model in APK: {p}"
                   assert infos[p].compress_type == 0, f"Model must be STORED (uncompressed for mmap): {p}"
                   assert infos[p].file_size > 100000, f"Suspiciously small model: {p} ({infos[p].file_size})"
+              for m in retired_models:
+                  p = f"assets/rdocs/document_processing/models/{m}/ONNX/model.onnx"
+                  assert p not in infos, f"Retired legacy model should not be bundled in APK: {p}"
               assert "lib/arm64-v8a/libonnxruntime.so" in infos, "Missing arm64-v8a libonnxruntime.so"
               assert "lib/arm64-v8a/libopencv_java4.so" in infos, "Missing arm64-v8a libopencv_java4.so"
               x86 = [n for n in infos if n.startswith("lib/x86_64/")]
               assert not x86, f"Release APK must be arm64-only, found x86_64 libs: {x86}"
               total_mb = sum(i.compress_size for i in infos.values()) / (1024 * 1024)
-              print(f"PASS: 14/14 STORED .onnx models + arm64-v8a libs verified (zip payload ~{total_mb:.1f} MB)")
+              print(f"PASS: 11/11 STORED .onnx models (QualityNet v2, 0 legacy v4 quality models) + arm64-v8a libs verified (zip payload ~{total_mb:.1f} MB)")
           PY
 
       - name: Prepare release artifacts and checksums

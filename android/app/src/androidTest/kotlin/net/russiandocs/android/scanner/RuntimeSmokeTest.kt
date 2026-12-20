@@ -14,23 +14,27 @@ import net.russiandocs.docproc.NativeLibraries
 import net.russiandocs.docproc.config.ModelPaths
 import net.russiandocs.docproc.imaging.Image
 import net.russiandocs.docproc.imaging.Io
-import net.russiandocs.docproc.modules.Blur
-import net.russiandocs.docproc.modules.Glare
+import net.russiandocs.docproc.modules.QualityNet
+import net.russiandocs.docproc.modules.QualityNetResult
 import net.russiandocs.docproc.pipeline.Device
 import net.russiandocs.docproc.pipeline.OcrTier
 import net.russiandocs.docproc.pipeline.Recognizer
 import net.russiandocs.docproc.pipeline.RunOptions
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.FixMethodOrder
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.junit.runners.MethodSorters
+import org.opencv.core.Mat
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 
 /**
  * Fast on-device/emulator runtime smoke test covering the actual Android ONNX Runtime + XNNPACK +
- * OpenCV + mmap stack. Guards against EP-specific regressions (such as ORT 1.21.1 XNNPACK
- * collapsing dynamic batch=28 to (1, 1) on Glare/Blur) that JVM-only tests cannot observe.
+ * OpenCV + mmap stack. Verifies QualityNet v2 CPU-vs-XNNPACK parity and crisp-vs-blurred separation,
+ * plus end-to-end Recognizer + QualityGate execution.
  */
 @RunWith(AndroidJUnit4::class)
 @FixMethodOrder(MethodSorters.NAME_ASCENDING)
@@ -56,41 +60,47 @@ class RuntimeSmokeTest {
     }
 
     @Test
-    fun test01_qualityTileBatchAllXnnpackModes() {
+    fun test01_qualityNetAllXnnpackModes() {
         val appCtx = InstrumentationRegistry.getInstrumentation().targetContext
         NativeLibraries.load()
         AndroidAssetsSetup.prepare(appCtx, useMmap = true)
         val root = ModelPaths.root()
         val paths = ModelPaths.load(root)
 
-        decodeTestAssetRgb("conformance/material/INTPASSPORT_2011/synth_01_INTPASSPORT_2011.jpg").use { img ->
-            var baselineGlare: Pair<String, Double>? = null
-            var baselineBlur: Pair<String, Double>? = null
+        decodeTestAssetRgb("conformance/material/INTPASSPORT_2011/synth_01_INTPASSPORT_2011.jpg").use { crisp ->
+            val blurredMat = Mat()
+            Imgproc.GaussianBlur(crisp.mat, blurredMat, Size(0.0, 0.0), 8.0)
+            Image.wrap(blurredMat).use { blurred ->
+                var baseCrisp: QualityNetResult? = null
+                var baseBlurred: QualityNetResult? = null
 
-            for (mode in listOf(XnnpackMode.OFF, XnnpackMode.DETECTORS_ONLY, XnnpackMode.ALL)) {
-                AndroidRuntimeConfig.resetMetrics()
-                AndroidRuntimeConfig.xnnpackMode = mode
-                AndroidRuntimeConfig.disableCpuMemArena = true
+                for (mode in listOf(XnnpackMode.OFF, XnnpackMode.DETECTORS_ONLY, XnnpackMode.ALL)) {
+                    AndroidRuntimeConfig.resetMetrics()
+                    AndroidRuntimeConfig.xnnpackMode = mode
+                    AndroidRuntimeConfig.disableCpuMemArena = true
 
-                val glareRes = Glare(root, paths, Device.CPU, 1).use { it.predict(img) }
-                val blurRes = Blur(root, paths, Device.CPU, 1).use { it.predict(img) }
-                Log.i(TAG, "mode=$mode glare=$glareRes blur=$blurRes")
+                    val qn = checkNotNull(QualityNet.openOrNull(root, paths, Device.CPU, 2)) {
+                        "QualityNet ONNX must be bundled in APK assets"
+                    }
+                    val (crispRes, blurRes) = qn.use { it.predict(crisp) to it.predict(blurred) }
+                    Log.i(TAG, "mode=$mode crisp=$crispRes blurred=$blurRes")
 
-                assertTrue("Glare label must be good/bad, got ${glareRes.first}", glareRes.first in setOf("good", "bad"))
-                assertTrue("Glare score must be finite in [0,1], got ${glareRes.second}", glareRes.second in 0.0..1.0)
-                assertTrue("Blur label must be good/bad, got ${blurRes.first}", blurRes.first in setOf("good", "bad"))
-                assertTrue("Blur score must be finite in [0,1], got ${blurRes.second}", blurRes.second in 0.0..1.0)
+                    assertTrue("Crisp QualityNet result must be valid ($mode)", crispRes.valid)
+                    assertTrue("Blurred QualityNet result must be valid ($mode)", blurRes.valid)
+                    assertTrue("Crisp doc blurRisk must be < 0.25, got ${crispRes.blurRisk}", crispRes.blurRisk < 0.25)
+                    assertTrue("Blurred doc blurRisk must be > 0.55, got ${blurRes.blurRisk}", blurRes.blurRisk > 0.55)
 
-                if (mode == XnnpackMode.OFF) {
-                    baselineGlare = glareRes
-                    baselineBlur = blurRes
-                } else {
-                    val baseGlare = checkNotNull(baselineGlare)
-                    val baseBlur = checkNotNull(baselineBlur)
-                    assertEquals("Glare verdict must match CPU baseline under $mode", baseGlare.first, glareRes.first)
-                    assertEquals("Glare score must match CPU baseline under $mode", baseGlare.second, glareRes.second, 1e-6)
-                    assertEquals("Blur verdict must match CPU baseline under $mode", baseBlur.first, blurRes.first)
-                    assertEquals("Blur score must match CPU baseline under $mode", baseBlur.second, blurRes.second, 1e-6)
+                    if (mode == XnnpackMode.OFF) {
+                        baseCrisp = crispRes
+                        baseBlurred = blurRes
+                    } else {
+                        val bc = checkNotNull(baseCrisp)
+                        val bb = checkNotNull(baseBlurred)
+                        assertEquals("Crisp blurRisk mismatch under $mode", bc.blurRisk, crispRes.blurRisk, 1e-3)
+                        assertEquals("Crisp glareRisk mismatch under $mode", bc.glareRisk, crispRes.glareRisk, 1e-3)
+                        assertEquals("Blurred blurRisk mismatch under $mode", bb.blurRisk, blurRes.blurRisk, 1e-3)
+                        assertEquals("Blurred glareRisk mismatch under $mode", bb.glareRisk, blurRes.glareRisk, 1e-3)
+                    }
                 }
             }
         }
@@ -126,7 +136,8 @@ class RuntimeSmokeTest {
 
                 decodeTestAssetRgb("conformance/material/$docDir/$stem.jpg").use { img ->
                     rec.run(img, RunOptions(imgSize = 1500, docconf = 0.5, wipeImages = true)).use { res ->
-                        Log.i(TAG, "$slug -> docType=${res.docType}, ocrFields=${res.ocr.size}")
+                        Log.i(TAG, "$slug -> docType=${res.docType}, ocrFields=${res.ocr.size}, gate=${res.qualityGate?.status}")
+                        assertNotNull("QualityGate result must be populated for $slug", res.qualityGate)
                         assertEquals("DocType mismatch for $slug", expType, res.docType)
                         for ((field, expected) in expOcr) {
                             assertEquals("OCR mismatch for $slug.$field", expected, res.ocr[field])

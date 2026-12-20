@@ -1,0 +1,452 @@
+package pipeline
+
+import (
+	"math"
+	"os"
+	"testing"
+
+	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/imaging"
+	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/inference"
+	"github.com/protei300/RussianDocsOCR/ports/go/internal/docproc/modules"
+)
+
+func f64ptr(v float64) *float64 { return &v }
+
+func reasonByCode(res *QualityGateResult, code string) (QualityGateReason, bool) {
+	for _, r := range res.Reasons {
+		if r.Code == code {
+			return r, true
+		}
+	}
+	return QualityGateReason{}, false
+}
+
+func makeSharpGridImage(t *testing.T, h, w int) imaging.Image {
+	t.Helper()
+	buf := make([]byte, h*w)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			// High-contrast 4px checkerboard stripes mimicking crisp dark ink on paper
+			if ((x/4)+(y/4))%2 == 0 {
+				buf[y*w+x] = 240
+			} else {
+				buf[y*w+x] = 25
+			}
+		}
+	}
+	img, err := imaging.NewGrayFromBytes(buf, w, h)
+	if err != nil {
+		t.Fatalf("NewGrayFromBytes: %v", err)
+	}
+	return img
+}
+
+func makeBlurredBytes(w, h int, sigmaPasses int) []byte {
+	buf := make([]byte, h*w)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if ((x/8)+(y/8))%2 == 0 {
+				buf[y*w+x] = 230
+			} else {
+				buf[y*w+x] = 30
+			}
+		}
+	}
+	for i := 0; i < sigmaPasses; i++ {
+		buf = binomialBlur5x5U8(buf, w, h)
+	}
+	return buf
+}
+
+func TestNormalizeQualityGateMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+		ok   bool
+	}{
+		{"", "warn", true},
+		{"  ", "warn", true},
+		{"warn", "warn", true},
+		{"WARN", "warn", true},
+		{"reject", "reject", true},
+		{" ReJeCt ", "reject", true},
+		{"off", "off", true},
+		{"strict", "", false},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeQualityGateMode(tc.in)
+		if tc.ok && err != nil {
+			t.Errorf("NormalizeQualityGateMode(%q) unexpected err: %v", tc.in, err)
+		}
+		if !tc.ok && err == nil {
+			t.Errorf("NormalizeQualityGateMode(%q) expected error, got %q", tc.in, got)
+		}
+		if tc.ok && got != tc.want {
+			t.Errorf("NormalizeQualityGateMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestDefaultQualityGateThresholds(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	if thr.DocMinSideReject != 250 || thr.DocMaxSideReject != 350 ||
+		thr.DocMinSideWarn != 380 || thr.DocMaxSideWarn != 550 {
+		t.Fatalf("unexpected doc size thresholds: %+v", thr)
+	}
+	if thr.QnBlurReject != 0.58 || thr.QnBlurWarn != 0.22 || thr.QnBlurP90Warn != 0.32 ||
+		thr.QnGlareWarn != 0.72 || thr.QnGlareMaxWarn != 0.82 {
+		t.Fatalf("unexpected QualityNet thresholds: %+v", thr)
+	}
+	if thr.DocConfReject != 0.35 || thr.DocConfWarn != 0.75 {
+		t.Fatalf("unexpected DocConf thresholds: %+v", thr)
+	}
+	if thr.PerspAngleDevWarn != 15.0 || thr.PerspOppEdgeRatioWarn != 1.35 || thr.ClippedTolPx != 2.0 {
+		t.Fatalf("unexpected geometry thresholds: %+v", thr)
+	}
+}
+
+func TestU8HistStatsAndLaplacian(t *testing.T) {
+	// [0, 10, 20, ..., 100]: 11 values, p5=5, p50=50, p95=95
+	vals := make([]byte, 11)
+	for i := range vals {
+		vals[i] = byte(i * 10)
+	}
+	p5, p50, p95, stdV, b250, b235 := u8HistStats(vals)
+	if math.Abs(p5-5.0) > 1e-9 || math.Abs(p50-50.0) > 1e-9 || math.Abs(p95-95.0) > 1e-9 {
+		t.Fatalf("percentiles got (%v, %v, %v), want (5, 50, 95)", p5, p50, p95)
+	}
+	if b250 != 0 || b235 != 0 {
+		t.Fatalf("expected 0 bright fracs, got (%v, %v)", b250, b235)
+	}
+	// Population std of {0,10,...,100} = 10 * sqrt(10)
+	wantStd := 10.0 * math.Sqrt(10.0)
+	if math.Abs(stdV-wantStd) > 1e-9 {
+		t.Fatalf("std got %v, want %v", stdV, wantStd)
+	}
+
+	// Uniform image must have Laplacian variance == 0.
+	flat := make([]byte, 16)
+	for i := range flat {
+		flat[i] = 128
+	}
+	if v := laplacianVar3x3Reflect101(flat, 4, 4); v != 0 {
+		t.Fatalf("flat laplacian var = %v, want 0", v)
+	}
+
+	// 3x3 single center impulse 100 with REFLECT_101:
+	// laplacian grid = [
+	//   [  0, 100,   0],
+	//   [100,-400, 100],
+	//   [  0, 100,   0],
+	// ] -> mean=0, sum(sq)=4*100^2 + 400^2 = 200000, var = 200000 / 9
+	imp := []byte{
+		0, 0, 0,
+		0, 100, 0,
+		0, 0, 0,
+	}
+	gotLap := laplacianVar3x3Reflect101(imp, 3, 3)
+	wantLap := 200000.0 / 9.0
+	if math.Abs(gotLap-wantLap) > 1e-9 {
+		t.Fatalf("impulse laplacian var = %v, want %v", gotLap, wantLap)
+	}
+}
+
+func TestGeometryRules(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	goodPhoto := docPhotometry{valid: true, median: 180, p5: 25, p95: 225, dynRange: 200, std: 55, bright250Frac: 0.01, lapVarNorm1000: 250}
+	goodQn := &modules.QualityNetResult{Valid: true, BlurRisk: 0.05, BlurP90: 0.08, GlareRisk: 0.1, GlareMax: 0.15, InfoCells: 100}
+
+	// 1. doc_too_small reject (min side < 250)
+	boxSmall := [4]float64{0, 0, 200, 600}
+	res := evaluateQualityGateCore(QualityGateInput{
+		DocumentBox: &boxSmall,
+		DocConf:     f64ptr(0.95),
+		QualityNet:  goodQn,
+	}, "reject", thr, nil, nil, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "doc_too_small"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected doc_too_small reject, got %+v", res.Reasons)
+	}
+	if res.Status != "reject" || !res.Stopped {
+		t.Fatalf("expected status=reject stopped=true, got status=%s stopped=%v", res.Status, res.Stopped)
+	}
+
+	// 2. doc_too_small warn (max side < 550)
+	boxWarn := [4]float64{0, 0, 400, 500}
+	res = evaluateQualityGateCore(QualityGateInput{
+		DocumentBox: &boxWarn,
+		DocConf:     f64ptr(0.95),
+		QualityNet:  goodQn,
+	}, "warn", thr, nil, nil, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "doc_too_small"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected doc_too_small warn, got %+v", res.Reasons)
+	}
+	if res.Status != "warn" || res.Stopped {
+		t.Fatalf("expected status=warn stopped=false, got status=%s stopped=%v", res.Status, res.Stopped)
+	}
+
+	// 3. extreme_perspective (warn-only)
+	skewed := [][]imaging.Point{{
+		{X: 100, Y: 100}, {X: 700, Y: 100}, {X: 850, Y: 500}, {X: 0, Y: 500},
+	}}
+	boxOk := [4]float64{0, 0, 900, 600}
+	res = evaluateQualityGateCore(QualityGateInput{
+		DocumentBox: &boxOk,
+		DocConf:     f64ptr(0.95),
+		QualityNet:  goodQn,
+	}, "reject", thr, skewed, skewed, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "extreme_perspective"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected extreme_perspective warn, got %+v", res.Reasons)
+	}
+	if res.Status != "warn" || res.Stopped {
+		t.Fatalf("perspective must be warn-only, got status=%s stopped=%v", res.Status, res.Stopped)
+	}
+
+	// 4. doc_clipped (info-only: must stay pass)
+	clipped := [][]imaging.Point{{
+		{X: 0, Y: 100}, {X: 800, Y: 100}, {X: 800, Y: 600}, {X: 0, Y: 600},
+	}}
+	res = evaluateQualityGateCore(QualityGateInput{
+		FrameW:      1000,
+		FrameH:      800,
+		DocConf:     f64ptr(0.95),
+		QualityNet:  goodQn,
+	}, "reject", thr, clipped, clipped, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "doc_clipped"); !ok || r.Severity != "info" || r.Value != 1 {
+		t.Fatalf("expected doc_clipped info with value=1, got %+v", res.Reasons)
+	}
+	if res.Status != "pass" || res.Stopped {
+		t.Fatalf("doc_clipped must stay pass, got status=%s stopped=%v", res.Status, res.Stopped)
+	}
+}
+
+func TestPhotometryAndWhitePaperProtection(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	goodQn := &modules.QualityNetResult{Valid: true, BlurRisk: 0.05, BlurP90: 0.05, GlareRisk: 0.05, GlareMax: 0.05, InfoCells: 50}
+	boxOk := [4]float64{0, 0, 1000, 700}
+
+	// Too dark reject (median < 40 && p95 < 65)
+	dark := docPhotometry{valid: true, median: 25, p5: 5, p95: 55, dynRange: 50, std: 18, bright250Frac: 0.0, lapVarNorm1000: 100}
+	res := evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.9), QualityNet: goodQn}, "warn", thr, nil, nil, dark, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "too_dark"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected too_dark reject, got %+v", res.Reasons)
+	}
+	// In warn mode, Stopped must stay false even when status == reject.
+	if res.Status != "reject" || res.Stopped {
+		t.Fatalf("warn mode must never stop: status=%s stopped=%v", res.Status, res.Stopped)
+	}
+
+	// Too bright reject (bright250 > 0.75 && dynRange < 40)
+	washed := docPhotometry{valid: true, median: 253, p5: 225, p95: 255, dynRange: 30, std: 10, bright250Frac: 0.85, lapVarNorm1000: 50}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.9), QualityNet: goodQn}, "reject", thr, nil, nil, washed, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "too_bright"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected too_bright reject, got %+v", res.Reasons)
+	}
+
+	// White-paper scan protection: >75% bright white pixels, BUT dark text gives high dyn_range=220 and std=45!
+	whiteScan := docPhotometry{valid: true, median: 252, p5: 35, p95: 255, dynRange: 220, std: 45, bright250Frac: 0.82, lapVarNorm1000: 300}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.9), QualityNet: goodQn}, "reject", thr, nil, nil, whiteScan, earlyQualityPhysics{}, true)
+	if _, ok := reasonByCode(res, "too_bright"); ok {
+		t.Fatalf("white-paper scan must NOT trigger too_bright: %+v", res.Reasons)
+	}
+	if res.Status != "pass" {
+		t.Fatalf("white-paper scan must pass, got %s (%+v)", res.Status, res.Reasons)
+	}
+
+	// Low contrast reject (dynRange < 35)
+	flat := docPhotometry{valid: true, median: 130, p5: 115, p95: 145, dynRange: 30, std: 18, bright250Frac: 0.0, lapVarNorm1000: 100}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.9), QualityNet: goodQn}, "warn", thr, nil, nil, flat, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "low_contrast"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected low_contrast reject, got %+v", res.Reasons)
+	}
+
+	// DocConf reject < 0.35 and warn < 0.75
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.30), QualityNet: goodQn}, "warn", thr, nil, nil, whiteScan, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "low_doc_conf"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected low_doc_conf reject, got %+v", res.Reasons)
+	}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.60), QualityNet: goodQn}, "warn", thr, nil, nil, whiteScan, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "low_doc_conf"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected low_doc_conf warn, got %+v", res.Reasons)
+	}
+}
+
+func TestQualityNetPrimaryAndFallbackRules(t *testing.T) {
+	thr := DefaultQualityGateThresholds()
+	goodPhoto := docPhotometry{valid: true, median: 180, p5: 25, p95: 225, dynRange: 200, std: 55, bright250Frac: 0.01, lapVarNorm1000: 250}
+	boxOk := [4]float64{0, 0, 1000, 700}
+
+	// QualityNet blur reject (>= 0.58)
+	qnBlurRej := &modules.QualityNetResult{Valid: true, BlurRisk: 0.60, BlurP90: 0.70, GlareRisk: 0.1, GlareMax: 0.1, InfoCells: 120}
+	res := evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95), QualityNet: qnBlurRej}, "reject", thr, nil, nil, goodPhoto, earlyQualityPhysics{}, true)
+	if res.Metrics["blur_source"] != "quality_net" {
+		t.Fatalf("blur_source=%v, want quality_net", res.Metrics["blur_source"])
+	}
+	if r, ok := reasonByCode(res, "blur"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected blur reject, got %+v", res.Reasons)
+	}
+	if !res.Stopped {
+		t.Fatalf("reject mode must stop on QualityNet blur reject")
+	}
+
+	// QualityNet blur_p90 warn (>= 0.32 while blur_risk < 0.22)
+	qnP90 := &modules.QualityNetResult{Valid: true, BlurRisk: 0.10, BlurP90: 0.35, GlareRisk: 0.1, GlareMax: 0.1, InfoCells: 120}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95), QualityNet: qnP90}, "warn", thr, nil, nil, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "blur"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected blur p90 warn, got %+v", res.Reasons)
+	}
+
+	// QualityNet glare_max warn-only (>= 0.82)
+	qnGlare := &modules.QualityNetResult{Valid: true, BlurRisk: 0.05, BlurP90: 0.08, GlareRisk: 0.20, GlareMax: 0.85, InfoCells: 120}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95), QualityNet: qnGlare}, "reject", thr, nil, nil, goodPhoto, earlyQualityPhysics{}, true)
+	if r, ok := reasonByCode(res, "glare"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected glare warn, got %+v", res.Reasons)
+	}
+	if res.Status != "warn" || res.Stopped {
+		t.Fatalf("glare must be warn-only, got status=%s stopped=%v", res.Status, res.Stopped)
+	}
+
+	// Physics fallback: white-paper median guard suppresses max_cell_clip250 glare warn on scans
+	physClip := earlyQualityPhysics{valid: true, supportCells: 12, hasQReblurMedian: true, qReblurMedian: 0.65, maxCellClip250: 0.55, maxCellBrightLoss: 0.02}
+	whitePhoto := docPhotometry{valid: true, median: 230, p5: 30, p95: 255, dynRange: 225, std: 50, bright250Frac: 0.60, lapVarNorm1000: 300}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95)}, "warn", thr, nil, nil, whitePhoto, physClip, false)
+	if res.Metrics["blur_source"] != "physics" {
+		t.Fatalf("blur_source=%v, want physics", res.Metrics["blur_source"])
+	}
+	if _, ok := reasonByCode(res, "glare"); ok {
+		t.Fatalf("white-paper median >= 215 should suppress clip glare warn: %+v", res.Reasons)
+	}
+
+	// Same clipping on non-white-paper doc (median < 215) triggers glare warn
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95)}, "warn", thr, nil, nil, goodPhoto, physClip, false)
+	if r, ok := reasonByCode(res, "glare"); !ok || r.Severity != "warn" {
+		t.Fatalf("expected physics glare warn on median<215, got %+v", res.Reasons)
+	}
+
+	// Physics blur reject via low support_cells (<= 2)
+	physLowSup := earlyQualityPhysics{valid: true, supportCells: 2, hasQReblurMedian: true, qReblurMedian: 0.60}
+	res = evaluateQualityGateCore(QualityGateInput{DocumentBox: &boxOk, DocConf: f64ptr(0.95)}, "warn", thr, nil, nil, goodPhoto, physLowSup, false)
+	if r, ok := reasonByCode(res, "blur"); !ok || r.Severity != "reject" {
+		t.Fatalf("expected blur reject on support_cells<=2, got %+v", res.Reasons)
+	}
+}
+
+func TestPhysicsKernelDistinguishesSharpFromBlurred(t *testing.T) {
+	w, h := 320, 240
+	sharp := make([]byte, w*h)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if ((x/4)+(y/4))%2 == 0 {
+				sharp[y*w+x] = 240
+			} else {
+				sharp[y*w+x] = 25
+			}
+		}
+	}
+	blurred := makeBlurredBytes(w, h, 8)
+
+	pSharp := computeEarlyQualityPhysicsGray(sharp, w, h, 200.0)
+	pBlur := computeEarlyQualityPhysicsGray(blurred, w, h, 200.0)
+	if !pSharp.valid || !pBlur.valid {
+		t.Fatalf("expected valid physics results: sharp=%v blur=%v", pSharp.valid, pBlur.valid)
+	}
+	if !pSharp.hasQReblurMedian || !pBlur.hasQReblurMedian {
+		t.Fatalf("expected q_reblur_median on both images")
+	}
+	if pSharp.qReblurMedian <= pBlur.qReblurMedian {
+		t.Fatalf("expected sharp q_reblur (%v) > blurred q_reblur (%v)", pSharp.qReblurMedian, pBlur.qReblurMedian)
+	}
+}
+
+func TestSummarizeQualityNetOutputs(t *testing.T) {
+	const g = modules.QualityNetGridSize
+	const plane = g * g
+	spatial := make([]float32, 3*plane)
+	var valid [g][g]bool
+
+	// Mark 4x4 top-left grid as valid (16 cells), 5 of them with info >= 0.18
+	for y := 0; y < 4; y++ {
+		for x := 0; x < 4; x++ {
+			valid[y][x] = true
+			idx := y*g + x
+			spatial[plane+idx] = 0.05   // background blur
+			spatial[2*plane+idx] = 0.01 // background glare
+		}
+	}
+	infoVals := []float32{0.1, 0.2, 0.4, 0.6, 0.8}
+	for i := 0; i < 5; i++ {
+		idx := i
+		spatial[idx] = 0.5
+		spatial[plane+idx] = infoVals[i]
+		spatial[2*plane+idx] = float32(i) * 0.2
+	}
+	out := modules.SummarizeQualityNetOutputs(spatial, []float32{0.25, 0.73}, valid)
+	if !out.Valid || out.InfoCells != 5 {
+		t.Fatalf("unexpected summary: %+v", out)
+	}
+	if out.BlurP50 != 0.4 || out.BlurP90 != 0.72 || out.GlareMax != 0.8 || out.GlareP95 != 0.76 {
+		t.Fatalf("unexpected percentiles: %+v", out)
+	}
+
+	// Fewer than 4 info cells -> falls back to all valid cells (16).
+	for i := 0; i < 5; i++ {
+		spatial[i] = 0.0
+	}
+	spatial[0] = 0.9
+	spatial[1] = 0.9
+	outFallback := modules.SummarizeQualityNetOutputs(spatial, []float32{0.1, 0.1}, valid)
+	if !outFallback.Valid || outFallback.InfoCells != 16 {
+		t.Fatalf("expected fallback to all 16 valid cells, got %+v", outFallback)
+	}
+}
+
+func TestOpenQualityNetOrNullMissingReturnsNil(t *testing.T) {
+	qn, err := modules.OpenQualityNetOrNull(t.TempDir(), nil, "ONNX", inference.CPU, 1)
+	if err != nil || qn != nil {
+		t.Fatalf("expected (nil, nil) for missing model, got (%v, %v)", qn, err)
+	}
+}
+
+func TestQualityNetRealONNXSmoke(t *testing.T) {
+	const modelPath = `C:\Projects\RussianDocs\document_processing\models\QualityNet\ONNX\model.onnx`
+	if _, err := os.Stat(modelPath); err != nil {
+		t.Skipf("QualityNet model not present at %s", modelPath)
+	}
+	if err := inference.InitEnvironment(); err != nil {
+		t.Skipf("ONNX Runtime unavailable: %v", err)
+	}
+	qn, err := modules.NewQualityNet(modelPath, inference.CPU, 1)
+	if err != nil {
+		t.Fatalf("NewQualityNet: %v", err)
+	}
+	defer qn.Close()
+
+	sharp := makeSharpGridImage(t, 480, 640)
+	defer sharp.Close()
+	res, err := qn.Predict(sharp)
+	if err != nil {
+		t.Fatalf("Predict: %v", err)
+	}
+	if !res.Valid || res.InfoCells <= 0 {
+		t.Fatalf("unexpected invalid QualityNet result: %+v", res)
+	}
+	if res.BlurRisk < 0 || res.BlurRisk > 1 || res.GlareRisk < 0 || res.GlareRisk > 1 {
+		t.Fatalf("risks out of [0,1]: %+v", res)
+	}
+
+	// End-to-end EvaluateQualityGate using real QualityNet result
+	docConf := 0.92
+	qg, err := EvaluateQualityGate(QualityGateInput{
+		DocImg:     sharp,
+		FrameW:     640,
+		FrameH:     480,
+		DocConf:    &docConf,
+		QualityNet: &res,
+		Mode:       QualityGateModeWarn,
+	})
+	if err != nil {
+		t.Fatalf("EvaluateQualityGate: %v", err)
+	}
+	if qg.Metrics["blur_source"] != "quality_net" {
+		t.Fatalf("expected blur_source=quality_net, got %v", qg.Metrics["blur_source"])
+	}
+}

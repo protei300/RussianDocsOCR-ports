@@ -96,6 +96,7 @@ import net.russiandocs.android.engine.PerformanceProfile
 import net.russiandocs.android.engine.ResolvedRuntimeProfile
 import net.russiandocs.docproc.pipeline.FieldChecks
 import net.russiandocs.docproc.pipeline.FieldVerdict
+import net.russiandocs.docproc.pipeline.QualityGateResult
 import net.russiandocs.docproc.registration.ReadStampEntry
 import java.util.Locale
 
@@ -106,6 +107,7 @@ data class ScanSuccessState(
     val normalizedDates: Map<String, String>,
     val fieldChecks: Map<String, FieldVerdict>,
     val quality: Map<String, String>,
+    val qualityGate: QualityGateResult? = null,
     val leasingDetected: Boolean,
     val stamps: List<ReadStampEntry> = emptyList(),
     val previewBitmap: Bitmap?,
@@ -408,7 +410,7 @@ fun ResultScreen(
     val presets = remember(data.docType, data.fields, data.normalizedDates) {
         DocFormatting.buildCopyPresets(data.docType, data.fields, data.normalizedDates)
     }
-    val qualityChips = remember(data.quality) { DocFormatting.buildQualityChips(data.quality) }
+    val qualityChips = remember(data.qualityGate) { DocFormatting.buildQualityChips(data.qualityGate) }
     val allFormatted = remember(data.docType, data.fields) {
         DocFormatting.buildFormattedText(data.docType, data.fields)
     }

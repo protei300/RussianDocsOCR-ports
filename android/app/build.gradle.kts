@@ -23,18 +23,15 @@ val generatedAssetsDir = file("build/generated/rdocsAssets")
 val generatedDebugDemoAssetsDir = file("build/generated/rdocsDebugDemoAssets")
 val generatedTestAssetsDir = file("build/generated/rdocsTestAssets")
 
-// Base-accurate + StampOCR v4 profile (14 models, ~193 MB uncompressed .onnx via mmap in models-v19) covering 16 types including registration stamps.
+// Base-accurate + QualityNet v2 + StampOCR v4 profile (11 models, ~184 MB uncompressed .onnx via mmap) covering 16 types including registration stamps.
 val baseModelSubdirs = listOf(
-    "Blur",
     "Borders",
     "DocDetect",
     "DocTypeAngles",
-    "Glare",
-    "LCDSpoofing",
     "OCR/cyrillic_accurate",
     "OCR/latin_accurate",
     "OCR/stamp_v4",
-    "PrintSpoofing",
+    "QualityNet",
     "RegistrationStamps",
     "StampFields",
     "TextFields",
@@ -269,6 +266,7 @@ dependencies {
     implementation(libs.cameraxLifecycle)
     implementation(libs.cameraxView)
 
+    testImplementation(libs.junit)
     androidTestImplementation(libs.androidxTestExtJunit)
     androidTestImplementation(libs.androidxTestRunner)
     androidTestImplementation(libs.junit)

@@ -24,6 +24,9 @@ public sealed record RunOptions
     /// about a document reaches its log - the service's in-memory recognition (ports/MEMORY.md §4).
     /// </summary>
     public bool Quiet { get; init; }
+
+    /// <summary>Layer B quality gate mode: <c>"warn"</c> (default), <c>"reject"</c>, or <c>"off"</c>.</summary>
+    public string QualityGateMode { get; init; } = QualityGate.DefaultMode;
 }
 
 /// <summary>One date field whose word-by-word reading was replaced by the reading of the whole line.</summary>
@@ -162,6 +165,9 @@ public sealed class Results : IDisposable
     /// <summary>Quality verdicts, keyed as the wire expects.</summary>
     public Dictionary<string, object> Quality { get; internal set; } = [];
 
+    /// <summary>Layer B document suitability quality gate verdict, or null when mode is <c>"off"</c>.</summary>
+    public QualityGateResult? QualityGate { get; internal set; }
+
     /// <summary>The selected document contours, in PRE-warp space. Debug only.</summary>
     public List<Point[]>? Segments { get; internal set; }
 
@@ -253,6 +259,7 @@ public sealed class Recognizer : IDisposable
     private readonly Blur _blur;
     private readonly Spoofing _printSpoofing;
     private readonly Spoofing _lcdSpoofing;
+    private readonly QualityNet? _qualityNet;
     private readonly DocDetector _docDetector;
     private readonly DocDeskewer _deskewer;
     private readonly TextFieldsDetector _textFields;
@@ -319,6 +326,7 @@ public sealed class Recognizer : IDisposable
         _blur = new Blur(root, paths, device, qualThreads);
         _printSpoofing = Spoofing.Print(root, paths, device, qualThreads);
         _lcdSpoofing = Spoofing.Lcd(root, paths, device, qualThreads);
+        _qualityNet = QualityNet.OpenOrNull(root, paths, device, qualThreads);
         _docDetector = new DocDetector(root, paths, device, intraOpThreads);
         _deskewer = DocDeskewer.ForPipeline();
         _device = device;
@@ -808,6 +816,30 @@ public sealed class Recognizer : IDisposable
             if (options.UpTo == "deskew.canvas")
             {
                 return results;
+            }
+
+            // ---- Layer B quality gate (before TextFields / OCR) -----------------------------
+            string qgMode = QualityGate.NormalizeMode(options.QualityGateMode);
+            if (qgMode != "off")
+            {
+                QualityNetResult? qn = _qualityNet?.Predict(deskewed);
+                QualityGateResult gate = QualityGate.Evaluate(
+                    docImg: deskewed,
+                    frameShape: (source.Height, source.Width),
+                    documentBox: results.DocumentBox,
+                    segm: segments,
+                    preBordersGeom: preBordersMap,
+                    docConf: meta.DocTypeConfidence,
+                    qualityScores: null,
+                    qualityNet: qn,
+                    mode: qgMode);
+                results.QualityGate = gate;
+                if (gate.Stopped)
+                {
+                    results.Timings = timings.Report();
+                    options.Sink.Emit("viewmodel", BuildViewModel(results, options.IncludeDebug));
+                    return results;
+                }
             }
 
             // ---- stage: fields.bbox ---------------------------------------------------------
@@ -1757,7 +1789,7 @@ public sealed class Recognizer : IDisposable
     {
         foreach (IDisposable? module in new IDisposable?[]
                  {
-                     _documentDetector, _docTypeAngles, _glare, _blur, _printSpoofing, _lcdSpoofing, _docDetector,
+                     _documentDetector, _docTypeAngles, _glare, _blur, _printSpoofing, _lcdSpoofing, _qualityNet, _docDetector,
                      _textFields, _migrationFields, _words, _addressLines, _addressTextKind, _stamps, _cyrillic, _latin,
                      _pageRegistrar,
                  }.Concat(_cardRegistrars.Values))

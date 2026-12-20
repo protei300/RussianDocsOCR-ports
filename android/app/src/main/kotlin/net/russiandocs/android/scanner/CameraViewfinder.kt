@@ -6,6 +6,7 @@ import android.graphics.YuvImage
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
@@ -19,12 +20,14 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -60,8 +63,76 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.delay
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+internal enum class LivePreviewHint(val label: String, val isReady: Boolean) {
+    TOO_DARK("Темно", isReady = false),
+    LOW_SHARPNESS("Наведите фокус", isReady = false),
+    READY("Готово к съёмке", isReady = true),
+}
+
+internal fun classifyPreviewLuma(meanY: Double, meanAbsLap: Double): LivePreviewHint = when {
+    meanY < 45.0 -> LivePreviewHint.TOO_DARK
+    meanAbsLap < 3.5 -> LivePreviewHint.LOW_SHARPNESS
+    else -> LivePreviewHint.READY
+}
+
+/**
+ * Lightweight Layer 0 center-50% Y-plane sampler (~0.2-0.5 ms per call):
+ * computes mean luminance and immediate-neighbor Laplacian energy on a strided grid.
+ */
+internal fun analyzePreviewYPlane(
+    yBuffer: ByteBuffer,
+    width: Int,
+    height: Int,
+    rowStride: Int,
+    pixelStride: Int,
+): LivePreviewHint {
+    if (width < 8 || height < 8 || rowStride <= 0 || pixelStride <= 0) {
+        return LivePreviewHint.LOW_SHARPNESS
+    }
+    val x0 = (width / 4).coerceAtLeast(1)
+    val x1 = (width * 3 / 4).coerceAtMost(width - 2)
+    val y0 = (height / 4).coerceAtLeast(1)
+    val y1 = (height * 3 / 4).coerceAtMost(height - 2)
+    if (x1 <= x0 || y1 <= y0) return LivePreviewHint.LOW_SHARPNESS
+
+    val stepX = ((x1 - x0) / 64).coerceAtLeast(2)
+    val stepY = ((y1 - y0) / 64).coerceAtLeast(2)
+    val basePos = yBuffer.position()
+    val limit = yBuffer.limit()
+
+    fun sample(x: Int, y: Int): Int {
+        val idx = basePos + y * rowStride + x * pixelStride
+        return if (idx in 0 until limit) yBuffer.get(idx).toInt() and 0xFF else 0
+    }
+
+    var sumY = 0L
+    var sumLap = 0L
+    var count = 0L
+    var y = y0
+    while (y < y1) {
+        var x = x0
+        while (x < x1) {
+            val c = sample(x, y)
+            val l = sample(x - 1, y)
+            val r = sample(x + 1, y)
+            val u = sample(x, y - 1)
+            val d = sample(x, y + 1)
+            sumY += c
+            sumLap += abs(4 * c - l - r - u - d)
+            count++
+            x += stepX
+        }
+        y += stepY
+    }
+    if (count == 0L) return LivePreviewHint.LOW_SHARPNESS
+    return classifyPreviewLuma(sumY.toDouble() / count, sumLap.toDouble() / count)
+}
 
 class CameraCaptureController {
     internal var captureAction: (() -> Unit)? = null
@@ -88,6 +159,7 @@ fun DocumentCameraCard(
     var cameraError by remember { mutableStateOf<String?>(null) }
     var cameraRef by remember { mutableStateOf<Camera?>(null) }
     var focusTapOffset by remember { mutableStateOf<Offset?>(null) }
+    var liveHint by remember { mutableStateOf<LivePreviewHint?>(null) }
 
     LaunchedEffect(focusTapOffset) {
         if (focusTapOffset != null) {
@@ -97,8 +169,13 @@ fun DocumentCameraCard(
     }
 
     val executor = remember { Executors.newSingleThreadExecutor() }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val lastAnalysisNs = remember { AtomicLong(0L) }
     DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
+        onDispose {
+            executor.shutdown()
+            analysisExecutor.shutdown()
+        }
     }
 
     Box(
@@ -135,7 +212,36 @@ fun DocumentCameraCard(
                             } else {
                                 CameraSelector.DEFAULT_FRONT_CAMERA
                             }
-                            val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture)
+                            val imageAnalysis = ImageAnalysis.Builder()
+                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                                .build()
+                                .also { analysis ->
+                                    analysis.setAnalyzer(analysisExecutor) { proxy ->
+                                        try {
+                                            val nowNs = System.nanoTime()
+                                            val prevNs = lastAnalysisNs.get()
+                                            if (nowNs - prevNs >= 330_000_000L && lastAnalysisNs.compareAndSet(prevNs, nowNs)) {
+                                                val yPlane = proxy.planes.firstOrNull()
+                                                if (yPlane != null) {
+                                                    val hint = analyzePreviewYPlane(
+                                                        yBuffer = yPlane.buffer.duplicate(),
+                                                        width = proxy.width,
+                                                        height = proxy.height,
+                                                        rowStride = yPlane.rowStride,
+                                                        pixelStride = yPlane.pixelStride,
+                                                    )
+                                                    ContextCompat.getMainExecutor(context).execute {
+                                                        liveHint = hint
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            proxy.close()
+                                        }
+                                    }
+                                }
+                            val cam = provider.bindToLifecycle(lifecycleOwner, selector, preview, imageCapture, imageAnalysis)
                             cameraRef = cam
                             hasFlash = cam.cameraInfo.hasFlashUnit()
                         } catch (t: Throwable) {
@@ -249,20 +355,40 @@ fun DocumentCameraCard(
                 }
             }
         } else {
-            // Top hint pill & flash toggle
+            // Top-center live advisory hint pill (never blocks shutter) & flash toggle
+            val hint = liveHint
             Surface(
-                color = Color.Black.copy(alpha = 0.48f),
+                color = Color.Black.copy(alpha = 0.52f),
                 shape = RoundedCornerShape(50),
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(14.dp),
+                    .align(Alignment.TopCenter)
+                    .padding(top = 14.dp, start = 58.dp, end = 58.dp),
             ) {
-                Text(
-                    text = if (isCapturing) "Снимаю..." else "Документ целиком · любой поворот",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.White,
+                Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (!isCapturing && hint != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (hint.isReady) Color(0xFF4ADE80) else Color(0xFFFFC107),
+                                ),
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = when {
+                            isCapturing -> "Снимаю..."
+                            hint != null -> hint.label
+                            else -> "Документ целиком · любой поворот"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color.White,
+                    )
+                }
             }
 
             if (hasFlash) {

@@ -1,0 +1,885 @@
+package net.russiandocs.docproc.pipeline
+
+import net.russiandocs.docproc.geometry.Chain
+import net.russiandocs.docproc.imaging.Geometry
+import net.russiandocs.docproc.imaging.Image
+import net.russiandocs.docproc.imaging.Pt
+import net.russiandocs.docproc.modules.DocBox
+import net.russiandocs.docproc.modules.QualityNetResult
+import net.russiandocs.docproc.tensors.PyNum
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfDouble
+import org.opencv.core.Rect
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import java.util.Arrays
+import kotlin.math.abs
+import kotlin.math.acos
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * Calibrated thresholds for Layer B document quality evaluation.
+ * Port of `document_processing/pipeline/quality_gate.py::QualityGateThresholds`.
+ */
+public data class QualityGateThresholds(
+    // Document size in original-frame pixels (before pipeline resize)
+    val docMinSideReject: Double = 250.0,
+    val docMaxSideReject: Double = 350.0,
+    val docMinSideWarn: Double = 380.0,
+    val docMaxSideWarn: Double = 550.0,
+
+    // Primary detector: QualityNet v2 (0.82 MB aspect-preserving ONNX)
+    val qnBlurReject: Double = 0.58,
+    val qnBlurWarn: Double = 0.22,
+    val qnBlurP90Warn: Double = 0.32,
+    val qnGlareWarn: Double = 0.72,
+    val qnGlareMaxWarn: Double = 0.82,
+
+    // Deterministic 12-cell Reblur physics + Laplacian fallback when QualityNet is unavailable
+    val reblurMedianReject: Double = 0.28,
+    val reblurMedianWarn: Double = 0.37,
+    val reblurWorst2Warn: Double = 0.25,
+    val reblurWorst2MinSupport: Int = 4,
+    val reblurDirGapReject: Double = 0.20,
+    val reblurDirGapWarn: Double = 0.145,
+    val reblurMinSupportReject: Int = 2,
+    val blurLapReject: Double = 10.0,
+    val blurLapWarn: Double = 25.0,
+    val blurLapMinStd: Double = 12.0,
+
+    // Legacy diagnostic thresholds retained for compatibility
+    val blurCoefReject: Double = 0.20,
+    val blurCoefWarn: Double = 0.50,
+
+    // Photometry on inner 94% of rectified document grayscale (0..255)
+    val darkMedianReject: Double = 40.0,
+    val darkP95Reject: Double = 65.0,
+    val darkMedianWarn: Double = 85.0,
+    val darkP95Warn: Double = 110.0,
+
+    val bright250FracReject: Double = 0.75,
+    val brightDynRangeReject: Double = 40.0,
+    val bright250FracWarn: Double = 0.65,
+    val brightDynRangeWarn: Double = 65.0,
+
+    val lowContrastDynReject: Double = 35.0,
+    val lowContrastStdReject: Double = 12.0,
+    val lowContrastDynWarn: Double = 50.0,
+    val lowContrastStdWarn: Double = 16.0,
+
+    // Document type confidence
+    val docConfReject: Double = 0.35,
+    val docConfWarn: Double = 0.75,
+
+    // Glare (warn-only; localized cell clipping fallback)
+    val glareCellClipWarn: Double = 0.38,
+    val glareWhitePaperMedianGuard: Double = 215.0,
+    val glareBrightLossWarn: Double = 0.15,
+    val glareCoefWarn: Double = 0.07,
+
+    // Perspective distortion of Borders quad (warn-only)
+    val perspAngleDevWarn: Double = 15.0,
+    val perspOppEdgeRatioWarn: Double = 1.35,
+
+    // Edge clipping tolerance on original frame (info-only)
+    val clippedTolPx: Double = 2.0,
+)
+
+public data class QualityGateReason(
+    val code: String,
+    val severity: String,
+    val value: Double,
+    val threshold: Double,
+)
+
+public data class QualityGateResult(
+    val status: String,
+    val mode: String,
+    val stopped: Boolean,
+    val reasons: List<QualityGateReason>,
+    val metrics: Map<String, Any?>,
+)
+
+/**
+ * Layer B document suitability quality gate.
+ * Port of `document_processing/pipeline/quality_gate.py` + `quality_physics.py`.
+ */
+public object QualityGate {
+
+    public const val DEFAULT_MODE: String = "warn"
+    public val VALID_MODES: Set<String> = setOf("off", "warn", "reject")
+    public val DEFAULT_THRESHOLDS: QualityGateThresholds = QualityGateThresholds()
+
+    public fun normalizeMode(mode: String?): String {
+        if (mode == null) return DEFAULT_MODE
+        val norm = mode.trim().lowercase()
+        require(norm in VALID_MODES) {
+            "quality_gate must be one of $VALID_MODES, got '$mode'"
+        }
+        return norm
+    }
+
+    /**
+     * Evaluates Layer B suitability signals for one rectified/cropped document.
+     */
+    public fun evaluate(
+        docImg: Image?,
+        frameShape: Pair<Int, Int>? = null,
+        documentBox: DocBox? = null,
+        segm: List<List<Pt>>? = null,
+        preBordersGeom: Chain? = null,
+        docConf: Double? = null,
+        qualityScores: Map<String, Double>? = null,
+        qualityNet: QualityNetResult? = null,
+        mode: String = DEFAULT_MODE,
+        thresholds: QualityGateThresholds = DEFAULT_THRESHOLDS,
+    ): QualityGateResult {
+        val normMode = normalizeMode(mode)
+        val blurCoef = qualityScores?.get("Blur")
+        val glareCoef = qualityScores?.get("Glare")
+
+        val (quadsRot, quadsOrig) = extractQuads(segm, preBordersGeom)
+
+        // 1. Effective document dimensions in original-frame pixels (before resize)
+        var docW: Double? = null
+        var docH: Double? = null
+        when {
+            documentBox != null -> {
+                docW = max(0.0, documentBox.x2 - documentBox.x1)
+                docH = max(0.0, documentBox.y2 - documentBox.y1)
+            }
+            quadsOrig.isNotEmpty() -> {
+                val allPts = quadsOrig.flatten()
+                docW = allPts.maxOf { it.x } - allPts.minOf { it.x }
+                docH = allPts.maxOf { it.y } - allPts.minOf { it.y }
+            }
+            frameShape != null -> {
+                docH = frameShape.first.toDouble()
+                docW = frameShape.second.toDouble()
+            }
+            docImg != null && !docImg.isEmpty -> {
+                docH = docImg.height.toDouble()
+                docW = docImg.width.toDouble()
+            }
+        }
+        val docMinSide = if (docW != null && docH != null) PyNum.roundDecimal(min(docW, docH), 1) else null
+        val docMaxSide = if (docW != null && docH != null) PyNum.roundDecimal(max(docW, docH), 1) else null
+
+        // 2. Perspective metrics from Borders quads
+        val perspQuads = if (quadsOrig.isNotEmpty()) quadsOrig else quadsRot
+        var perspMaxAngleDev: Double? = null
+        var perspOppEdgeRatio: Double? = null
+        if (perspQuads.isNotEmpty()) {
+            var maxAngle = 0.0
+            var maxRatio = 0.0
+            for (q in perspQuads) {
+                val (a, r) = quadPerspectiveMetrics(q)
+                if (a > maxAngle) maxAngle = a
+                if (r > maxRatio) maxRatio = r
+            }
+            perspMaxAngleDev = PyNum.roundDecimal(maxAngle, 2)
+            perspOppEdgeRatio = PyNum.roundDecimal(maxRatio, 4)
+        }
+
+        // 3. Clipped edges on original frame (info-only)
+        var clippedEdges: Int? = null
+        if (quadsOrig.isNotEmpty() && frameShape != null && frameShape.first > 0 && frameShape.second > 0) {
+            val fh = frameShape.first
+            val fw = frameShape.second
+            clippedEdges = quadsOrig.sumOf { clippedEdgesCount(it, fw, fh, thresholds.clippedTolPx) }
+        }
+
+        // 4. Photometry + QualityNet v2 (primary) or 12-cell Reblur physics (fallback)
+        val photo = computeDocumentPhotometry(docImg)
+        val useQn = qualityNet != null && qualityNet.valid
+        val phys = if (useQn) null else computeEarlyQualityPhysics(docImg)
+
+        val metrics = LinkedHashMap<String, Any?>()
+        metrics["doc_min_side"] = docMinSide
+        metrics["doc_max_side"] = docMaxSide
+        metrics["doc_conf"] = docConf?.let { PyNum.roundDecimal(it, 4) }
+        metrics["blur_source"] = if (useQn) "quality_net" else "physics"
+        metrics["qn_blur_risk"] = if (useQn) qualityNet.blurRisk else null
+        metrics["qn_blur_p90"] = if (useQn) qualityNet.blurP90 else null
+        metrics["qn_glare_risk"] = if (useQn) qualityNet.glareRisk else null
+        metrics["qn_glare_max"] = if (useQn) qualityNet.glareMax else null
+        metrics["qn_info_cells"] = if (useQn) qualityNet.infoCells else null
+        metrics["blur_coef"] = blurCoef?.let { PyNum.roundDecimal(it, 4) }
+        metrics["glare_coef"] = glareCoef?.let { PyNum.roundDecimal(it, 4) }
+        metrics["lap_var_norm1000"] = photo["lap_var_norm1000"]
+        metrics["q_reblur_median"] = phys?.qReblurMedian
+        metrics["q_reblur_worst2"] = phys?.qReblurWorst2
+        metrics["q_dir_gap"] = phys?.qDirGap
+        metrics["support_cells"] = phys?.supportCells
+        metrics["low_energy_cells"] = phys?.lowEnergyCells
+        metrics["max_cell_clip250"] = phys?.maxCellClip250
+        metrics["max_cell_bright_loss"] = phys?.maxCellBrightLoss
+        metrics["photo_median"] = photo["photo_median"]
+        metrics["photo_p95"] = photo["photo_p95"]
+        metrics["photo_std"] = photo["photo_std"]
+        metrics["photo_dyn_range"] = photo["photo_dyn_range"]
+        metrics["photo_bright250_frac"] = photo["photo_bright250_frac"]
+        metrics["persp_max_angle_dev"] = perspMaxAngleDev
+        metrics["persp_opp_edge_ratio"] = perspOppEdgeRatio
+        metrics["quad_clipped_edges"] = clippedEdges
+
+        val reasons = ArrayList<QualityGateReason>()
+
+        // Rule 1: doc_too_small
+        if (docMinSide != null && docMaxSide != null) {
+            when {
+                docMinSide < thresholds.docMinSideReject ->
+                    reasons += reason("doc_too_small", "reject", docMinSide, thresholds.docMinSideReject)
+                docMaxSide < thresholds.docMaxSideReject ->
+                    reasons += reason("doc_too_small", "reject", docMaxSide, thresholds.docMaxSideReject)
+                docMinSide < thresholds.docMinSideWarn ->
+                    reasons += reason("doc_too_small", "warn", docMinSide, thresholds.docMinSideWarn)
+                docMaxSide < thresholds.docMaxSideWarn ->
+                    reasons += reason("doc_too_small", "warn", docMaxSide, thresholds.docMaxSideWarn)
+            }
+        }
+
+        // Rule 2: blur (QualityNet v2 primary; 12-cell Reblur + Laplacian fallback)
+        val lap = photo["lap_var_norm1000"]
+        val pStd = photo["photo_std"]
+        if (useQn) {
+            val qnBr = qualityNet.blurRisk
+            val qnBp90 = qualityNet.blurP90
+            when {
+                qnBr >= thresholds.qnBlurReject ->
+                    reasons += reason("blur", "reject", qnBr, thresholds.qnBlurReject)
+                qnBr >= thresholds.qnBlurWarn ->
+                    reasons += reason("blur", "warn", qnBr, thresholds.qnBlurWarn)
+                qnBp90 >= thresholds.qnBlurP90Warn ->
+                    reasons += reason("blur", "warn", qnBp90, thresholds.qnBlurP90Warn)
+            }
+        } else if (phys != null) {
+            val lapReliable = lap != null && pStd != null && pStd >= thresholds.blurLapMinStd
+            val qMed = phys.qReblurMedian
+            val qW2 = phys.qReblurWorst2
+            val qDir = phys.qDirGap
+            val sup = phys.supportCells
+            when {
+                qMed != null && qMed < thresholds.reblurMedianReject ->
+                    reasons += reason("blur", "reject", qMed, thresholds.reblurMedianReject)
+                qDir != null && qDir >= thresholds.reblurDirGapReject ->
+                    reasons += reason("blur", "reject", qDir, thresholds.reblurDirGapReject)
+                lapReliable && lap < thresholds.blurLapReject ->
+                    reasons += reason("blur", "reject", lap, thresholds.blurLapReject)
+                phys.valid && sup <= thresholds.reblurMinSupportReject ->
+                    reasons += reason("blur", "reject", sup.toDouble(), thresholds.reblurMinSupportReject.toDouble())
+                qMed != null && qMed < thresholds.reblurMedianWarn ->
+                    reasons += reason("blur", "warn", qMed, thresholds.reblurMedianWarn)
+                qW2 != null && sup >= thresholds.reblurWorst2MinSupport && qW2 < thresholds.reblurWorst2Warn ->
+                    reasons += reason("blur", "warn", qW2, thresholds.reblurWorst2Warn)
+                qDir != null && qDir >= thresholds.reblurDirGapWarn ->
+                    reasons += reason("blur", "warn", qDir, thresholds.reblurDirGapWarn)
+                lapReliable && lap < thresholds.blurLapWarn ->
+                    reasons += reason("blur", "warn", lap, thresholds.blurLapWarn)
+            }
+        }
+
+        // Rule 3: too_dark
+        val pMed = photo["photo_median"]
+        val p95 = photo["photo_p95"]
+        if (pMed != null && p95 != null) {
+            when {
+                pMed < thresholds.darkMedianReject && p95 < thresholds.darkP95Reject ->
+                    reasons += reason("too_dark", "reject", pMed, thresholds.darkMedianReject)
+                pMed < thresholds.darkMedianWarn ->
+                    reasons += reason("too_dark", "warn", pMed, thresholds.darkMedianWarn)
+                p95 < thresholds.darkP95Warn ->
+                    reasons += reason("too_dark", "warn", p95, thresholds.darkP95Warn)
+            }
+        }
+
+        // Rule 4: too_bright (gated by dynamic range to protect white-paper scans)
+        val b250 = photo["photo_bright250_frac"]
+        val dyn = photo["photo_dyn_range"]
+        if (b250 != null && dyn != null) {
+            when {
+                b250 > thresholds.bright250FracReject && dyn < thresholds.brightDynRangeReject ->
+                    reasons += reason("too_bright", "reject", b250, thresholds.bright250FracReject)
+                b250 > thresholds.bright250FracWarn && dyn < thresholds.brightDynRangeWarn ->
+                    reasons += reason("too_bright", "warn", b250, thresholds.bright250FracWarn)
+            }
+        }
+
+        // Rule 5: low_contrast
+        if (dyn != null && pStd != null) {
+            when {
+                dyn < thresholds.lowContrastDynReject ->
+                    reasons += reason("low_contrast", "reject", dyn, thresholds.lowContrastDynReject)
+                pStd < thresholds.lowContrastStdReject ->
+                    reasons += reason("low_contrast", "reject", pStd, thresholds.lowContrastStdReject)
+                dyn < thresholds.lowContrastDynWarn ->
+                    reasons += reason("low_contrast", "warn", dyn, thresholds.lowContrastDynWarn)
+                pStd < thresholds.lowContrastStdWarn ->
+                    reasons += reason("low_contrast", "warn", pStd, thresholds.lowContrastStdWarn)
+            }
+        }
+
+        // Rule 6: low_doc_conf
+        if (docConf != null) {
+            when {
+                docConf < thresholds.docConfReject ->
+                    reasons += reason("low_doc_conf", "reject", docConf, thresholds.docConfReject)
+                docConf < thresholds.docConfWarn ->
+                    reasons += reason("low_doc_conf", "warn", docConf, thresholds.docConfWarn)
+            }
+        }
+
+        // Rule 7: glare (warn-only)
+        if (useQn) {
+            val qnGr = qualityNet.glareRisk
+            val qnGmax = qualityNet.glareMax
+            when {
+                qnGr >= thresholds.qnGlareWarn ->
+                    reasons += reason("glare", "warn", qnGr, thresholds.qnGlareWarn)
+                qnGmax >= thresholds.qnGlareMaxWarn ->
+                    reasons += reason("glare", "warn", qnGmax, thresholds.qnGlareMaxWarn)
+            }
+        } else if (phys != null) {
+            val mClip = phys.maxCellClip250
+            val mBloss = phys.maxCellBrightLoss
+            when {
+                pMed != null && pMed < thresholds.glareWhitePaperMedianGuard &&
+                    mClip != null && mClip >= thresholds.glareCellClipWarn ->
+                    reasons += reason("glare", "warn", mClip, thresholds.glareCellClipWarn)
+                mBloss != null && mBloss >= thresholds.glareBrightLossWarn ->
+                    reasons += reason("glare", "warn", mBloss, thresholds.glareBrightLossWarn)
+            }
+        }
+
+        // Rule 8: extreme_perspective (warn-only)
+        if (perspMaxAngleDev != null && perspMaxAngleDev > thresholds.perspAngleDevWarn) {
+            reasons += reason("extreme_perspective", "warn", perspMaxAngleDev, thresholds.perspAngleDevWarn)
+        } else if (perspOppEdgeRatio != null && perspOppEdgeRatio > thresholds.perspOppEdgeRatioWarn) {
+            reasons += reason("extreme_perspective", "warn", perspOppEdgeRatio, thresholds.perspOppEdgeRatioWarn)
+        }
+
+        // Rule 9: doc_clipped (info-only, never elevates status to warn/reject)
+        if (clippedEdges != null && clippedEdges > 0) {
+            reasons += reason("doc_clipped", "info", clippedEdges.toDouble(), 1.0)
+        }
+
+        val hasReject = reasons.any { it.severity == "reject" }
+        val hasWarn = reasons.any { it.severity == "warn" }
+        val status = when {
+            hasReject -> "reject"
+            hasWarn -> "warn"
+            else -> "pass"
+        }
+
+        return QualityGateResult(
+            status = status,
+            mode = normMode,
+            stopped = normMode == "reject" && status == "reject",
+            reasons = reasons,
+            metrics = metrics,
+        )
+    }
+
+    /** Inner-94% grayscale 256-bin histogram photometry and normalized Laplacian sharpness. */
+    public fun computeDocumentPhotometry(docImg: Image?): Map<String, Double> {
+        if (docImg == null || docImg.isEmpty || docImg.width <= 0 || docImg.height <= 0) {
+            return emptyMap()
+        }
+        val gray = toGrayU8Mat(docImg.mat) ?: return emptyMap()
+        var innerSub: Mat? = null
+        var g1000: Mat? = null
+        var lap: Mat? = null
+        var meanMat: MatOfDouble? = null
+        var stdMat: MatOfDouble? = null
+        try {
+            val h = gray.rows()
+            val w = gray.cols()
+            val mh = if (h > 40 && w > 40) (h * 0.03).toInt() else 0
+            val mw = if (h > 40 && w > 40) (w * 0.03).toInt() else 0
+            val inner = if (mh > 0 && mw > 0 && h - 2 * mh > 0 && w - 2 * mw > 0) {
+                gray.submat(Rect(mw, mh, w - 2 * mw, h - 2 * mh)).also { innerSub = it }
+            } else {
+                gray
+            }
+
+            val stats = u8HistStats(inner)
+
+            val ih = inner.rows()
+            val iw = inner.cols()
+            val scale1000 = 1000.0 / max(max(ih, iw), 1).toDouble()
+            val nw = max(2, PyNum.roundHalfEvenToInt(iw * scale1000))
+            val nh = max(2, PyNum.roundHalfEvenToInt(ih * scale1000))
+            val interp = if (scale1000 < 1.0) Imgproc.INTER_AREA else Imgproc.INTER_LINEAR
+            val resized = Mat().also { g1000 = it }
+            Imgproc.resize(inner, resized, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, interp)
+
+            val lapMat = Mat().also { lap = it }
+            Imgproc.Laplacian(resized, lapMat, CvType.CV_64F)
+            val m = MatOfDouble().also { meanMat = it }
+            val s = MatOfDouble().also { stdMat = it }
+            Core.meanStdDev(lapMat, m, s)
+            val stdVal = s.toArray().firstOrNull() ?: 0.0
+            val lapVar = stdVal * stdVal
+
+            return linkedMapOf(
+                "photo_median" to PyNum.roundDecimal(stats.p50, 2),
+                "photo_p5" to PyNum.roundDecimal(stats.p5, 2),
+                "photo_p95" to PyNum.roundDecimal(stats.p95, 2),
+                "photo_dyn_range" to PyNum.roundDecimal(stats.p95 - stats.p5, 2),
+                "photo_std" to PyNum.roundDecimal(stats.std, 2),
+                "photo_bright250_frac" to PyNum.roundDecimal(stats.bright250Frac, 4),
+                "lap_var_norm1000" to PyNum.roundDecimal(lapVar, 2),
+            )
+        } finally {
+            stdMat?.release()
+            meanMat?.release()
+            lap?.release()
+            g1000?.release()
+            innerSub?.release()
+            gray.release()
+        }
+    }
+
+    internal data class PhysicsResult(
+        val valid: Boolean,
+        val supportCells: Int = 0,
+        val lowEnergyCells: Int = 0,
+        val qReblurMedian: Double? = null,
+        val qReblurWorst2: Double? = null,
+        val qDirGap: Double? = null,
+        val maxCellClip250: Double? = null,
+        val maxCellBrightLoss: Double? = null,
+    )
+
+    /** Deterministic 12-cell Reblur physics fallback matching `quality_physics.py`. */
+    internal fun computeEarlyQualityPhysics(
+        docImg: Image?,
+        maxSide: Int = 1000,
+        minEnergyPerPx: Double = 200.0,
+    ): PhysicsResult {
+        if (docImg == null || docImg.isEmpty || docImg.width < 16 || docImg.height < 16) {
+            return PhysicsResult(valid = false)
+        }
+        val gray0 = toGrayU8Mat(docImg.mat) ?: return PhysicsResult(valid = false)
+        var innerSub: Mat? = null
+        var grayScaled: Mat? = null
+        var kernel: Mat? = null
+        var soft: Mat? = null
+        var gxMat: Mat? = null
+        var gyMat: Mat? = null
+        var sxMat: Mat? = null
+        var syMat: Mat? = null
+        try {
+            val h0 = gray0.rows()
+            val w0 = gray0.cols()
+            if (h0 < 16 || w0 < 16) return PhysicsResult(valid = false)
+            val mh = if (h0 > 40 && w0 > 40) (h0 * 0.03).toInt() else 0
+            val mw = if (h0 > 40 && w0 > 40) (w0 * 0.03).toInt() else 0
+            val inner = if (mh > 0 && mw > 0 && h0 - 2 * mh > 0 && w0 - 2 * mw > 0) {
+                gray0.submat(Rect(mw, mh, w0 - 2 * mw, h0 - 2 * mh)).also { innerSub = it }
+            } else {
+                gray0
+            }
+
+            val ih = inner.rows()
+            val iw = inner.cols()
+            val m = max(ih, iw)
+            val gray = if (m > maxSide && m > 0) {
+                val scale = maxSide.toDouble() / m.toDouble()
+                val nw = max(2, PyNum.roundHalfEvenToInt(iw * scale))
+                val nh = max(2, PyNum.roundHalfEvenToInt(ih * scale))
+                Mat().also {
+                    grayScaled = it
+                    Imgproc.resize(inner, it, Size(nw.toDouble(), nh.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+                }
+            } else {
+                inner
+            }
+
+            val h = gray.rows()
+            val w = gray.cols()
+            val k = Mat(1, 5, CvType.CV_32F).also {
+                kernel = it
+                it.put(0, 0, floatArrayOf(1.0f / 16f, 4.0f / 16f, 6.0f / 16f, 4.0f / 16f, 1.0f / 16f))
+            }
+            val softMat = if (h < 3 || w < 3) {
+                gray.clone().also { soft = it }
+            } else {
+                Mat().also {
+                    soft = it
+                    Imgproc.sepFilter2D(gray, it, CvType.CV_8U, k, k, org.opencv.core.Point(-1.0, -1.0), 0.0, Core.BORDER_REPLICATE)
+                }
+            }
+
+            val gxM = Mat().also { gxMat = it }
+            val gyM = Mat().also { gyMat = it }
+            val sxM = Mat().also { sxMat = it }
+            val syM = Mat().also { syMat = it }
+            if (h < 3 || w < 3) {
+                gxM.create(h, w, CvType.CV_16S); gxM.setTo(org.opencv.core.Scalar.all(0.0))
+                gyM.create(h, w, CvType.CV_16S); gyM.setTo(org.opencv.core.Scalar.all(0.0))
+                sxM.create(h, w, CvType.CV_16S); sxM.setTo(org.opencv.core.Scalar.all(0.0))
+                syM.create(h, w, CvType.CV_16S); syM.setTo(org.opencv.core.Scalar.all(0.0))
+            } else {
+                Imgproc.Sobel(gray, gxM, CvType.CV_16S, 1, 0, 3, 1.0, 0.0, Core.BORDER_REPLICATE)
+                Imgproc.Sobel(gray, gyM, CvType.CV_16S, 0, 1, 3, 1.0, 0.0, Core.BORDER_REPLICATE)
+                Imgproc.Sobel(softMat, sxM, CvType.CV_16S, 1, 0, 3, 1.0, 0.0, Core.BORDER_REPLICATE)
+                Imgproc.Sobel(softMat, syM, CvType.CV_16S, 0, 1, 3, 1.0, 0.0, Core.BORDER_REPLICATE)
+            }
+
+            val n = h * w
+            val gBytes = readContinuousU8(gray)
+            val gxArr = readContinuousI16(gxM)
+            val gyArr = readContinuousI16(gyM)
+            val sxArr = readContinuousI16(sxM)
+            val syArr = readContinuousI16(syM)
+
+            var e0Global = 0L
+            for (i in 0 until n) {
+                val gx = gxArr[i].toLong()
+                val gy = gyArr[i].toLong()
+                e0Global += gx * gx + gy * gy
+            }
+            val globalEpp = e0Global.toDouble() / max(1, n).toDouble()
+
+            val cols = if (h >= w) 3 else 4
+            val rows = if (h >= w) 4 else 3
+            val xs = IntArray(cols + 1) { i -> (i * w) / cols }
+            val ys = IntArray(rows + 1) { j -> (j * h) / rows }
+
+            val qSupported = ArrayList<Double>(cols * rows)
+            val qXSupported = ArrayList<Double>(cols * rows)
+            val qYSupported = ArrayList<Double>(cols * rows)
+            var lowEnergyCells = 0
+            var maxCellClip250 = 0.0
+            var maxCellBrightLoss = 0.0
+            val hist = LongArray(256)
+
+            for (r in 0 until rows) {
+                val y1 = ys[r]
+                val y2 = ys[r + 1]
+                for (c in 0 until cols) {
+                    val x1 = xs[c]
+                    val x2 = xs[c + 1]
+                    val area = max(1, (y2 - y1) * (x2 - x1))
+                    var e0 = 0L
+                    var e1 = 0L
+                    var e0x = 0L
+                    var e1x = 0L
+                    var e0y = 0L
+                    var e1y = 0L
+                    Arrays.fill(hist, 0L)
+
+                    for (y in y1 until y2) {
+                        val rowOff = y * w
+                        for (x in x1 until x2) {
+                            val idx = rowOff + x
+                            val gx = gxArr[idx].toLong()
+                            val gy = gyArr[idx].toLong()
+                            val sx = sxArr[idx].toLong()
+                            val sy = syArr[idx].toLong()
+                            val gxx = gx * gx
+                            val gyy = gy * gy
+                            val sxx = sx * sx
+                            val syy = sy * sy
+                            e0x += gxx
+                            e0y += gyy
+                            e1x += sxx
+                            e1y += syy
+                            e0 += gxx + gyy
+                            e1 += sxx + syy
+                            hist[gBytes[idx].toInt() and 0xFF]++
+                        }
+                    }
+
+                    val epp = e0.toDouble() / area.toDouble()
+                    var clipSum = 0L
+                    for (b in 250 until 256) clipSum += hist[b]
+                    var bright235Sum = clipSum
+                    for (b in 235 until 250) bright235Sum += hist[b]
+                    val clip250 = clipSum.toDouble() / area.toDouble()
+                    val bright235 = bright235Sum.toDouble() / area.toDouble()
+
+                    if (epp >= minEnergyPerPx && e0 > 0L) {
+                        qSupported += 1.0 - e1.toDouble() / e0.toDouble()
+                    } else {
+                        lowEnergyCells++
+                    }
+
+                    if (e0x.toDouble() / area.toDouble() >= minEnergyPerPx * 0.4 && e0x > 0L) {
+                        qXSupported += 1.0 - e1x.toDouble() / e0x.toDouble()
+                    }
+                    if (e0y.toDouble() / area.toDouble() >= minEnergyPerPx * 0.4 && e0y > 0L) {
+                        qYSupported += 1.0 - e1y.toDouble() / e0y.toDouble()
+                    }
+
+                    if (clip250 > maxCellClip250) maxCellClip250 = clip250
+                    val relE = epp / max(globalEpp, 1.0)
+                    val brightLoss = bright235 * max(0.0, 1.0 - min(1.0, relE / 0.35))
+                    if (brightLoss > maxCellBrightLoss) maxCellBrightLoss = brightLoss
+                }
+            }
+
+            qSupported.sort()
+            val support = qSupported.size
+            val qMedian = if (support > 0) PyNum.roundDecimal(medianSorted(qSupported), 4) else null
+            val qWorst2 = when {
+                support >= 2 -> PyNum.roundDecimal((qSupported[0] + qSupported[1]) / 2.0, 4)
+                support == 1 -> PyNum.roundDecimal(qSupported[0], 4)
+                else -> null
+            }
+
+            var dirGap: Double? = null
+            if (qXSupported.isNotEmpty() && qYSupported.isNotEmpty()) {
+                qXSupported.sort()
+                qYSupported.sort()
+                dirGap = PyNum.roundDecimal(abs(medianSorted(qXSupported) - medianSorted(qYSupported)), 4)
+            }
+
+            return PhysicsResult(
+                valid = true,
+                supportCells = support,
+                lowEnergyCells = lowEnergyCells,
+                qReblurMedian = qMedian,
+                qReblurWorst2 = qWorst2,
+                qDirGap = dirGap,
+                maxCellClip250 = PyNum.roundDecimal(maxCellClip250, 4),
+                maxCellBrightLoss = PyNum.roundDecimal(maxCellBrightLoss, 4),
+            )
+        } finally {
+            syMat?.release()
+            sxMat?.release()
+            gyMat?.release()
+            gxMat?.release()
+            soft?.release()
+            kernel?.release()
+            grayScaled?.release()
+            innerSub?.release()
+            gray0.release()
+        }
+    }
+
+    private data class HistStats(
+        val p5: Double,
+        val p50: Double,
+        val p95: Double,
+        val std: Double,
+        val bright250Frac: Double,
+    )
+
+    private fun u8HistStats(gray: Mat): HistStats {
+        val h = gray.rows()
+        val w = gray.cols()
+        val nPx = h * w
+        val hist = LongArray(256)
+        if (gray.isContinuous) {
+            val buf = ByteArray(nPx)
+            gray.get(0, 0, buf)
+            for (i in 0 until nPx) {
+                hist[buf[i].toInt() and 0xFF]++
+            }
+        } else {
+            val row = ByteArray(w)
+            for (y in 0 until h) {
+                gray.get(y, 0, row)
+                for (x in 0 until w) {
+                    hist[row[x].toInt() and 0xFF]++
+                }
+            }
+        }
+
+        val cdf = LongArray(256)
+        var acc = 0L
+        for (i in 0 until 256) {
+            acc += hist[i]
+            cdf[i] = acc
+        }
+
+        fun pct(q: Double): Double {
+            val pos = (q / 100.0) * (nPx - 1)
+            val lo = floor(pos).toInt()
+            val hi = ceil(pos).toInt()
+            val vLo = searchSortedLeft(cdf, lo + 1L)
+            if (hi == lo) return vLo.toDouble()
+            val vHi = searchSortedLeft(cdf, hi + 1L)
+            return vLo + (pos - lo) * (vHi - vLo)
+        }
+
+        val p5 = pct(5.0)
+        val p50 = pct(50.0)
+        val p95 = pct(95.0)
+        var sum = 0.0
+        var sumSq = 0.0
+        var brightSum = 0L
+        for (b in 0 until 256) {
+            val c = hist[b]
+            sum += c * b
+            sumSq += c * (b.toDouble() * b.toDouble())
+            if (b >= 250) brightSum += c
+        }
+        val meanV = sum / nPx
+        val varV = max(0.0, sumSq / nPx - meanV * meanV)
+        val stdV = sqrt(varV)
+        val bright250 = brightSum.toDouble() / nPx
+        return HistStats(p5, p50, p95, stdV, bright250)
+    }
+
+    private fun searchSortedLeft(cdf: LongArray, target: Long): Int {
+        var lo = 0
+        var hi = cdf.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (cdf[mid] < target) lo = mid + 1 else hi = mid
+        }
+        return min(lo, cdf.size - 1)
+    }
+
+    private fun toGrayU8Mat(src: Mat): Mat? {
+        if (src.empty() || src.rows() <= 0 || src.cols() <= 0) return null
+        val ch = src.channels()
+        val gray = Mat()
+        when (ch) {
+            1 -> src.copyTo(gray)
+            4 -> Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGBA2GRAY)
+            else -> Imgproc.cvtColor(src, gray, Imgproc.COLOR_RGB2GRAY)
+        }
+        if (CvType.depth(gray.type()) != CvType.CV_8U) {
+            val u8 = Mat()
+            val clamped = Mat()
+            try {
+                Core.min(gray, org.opencv.core.Scalar.all(255.0), clamped)
+                Core.max(clamped, org.opencv.core.Scalar.all(0.0), clamped)
+                clamped.convertTo(u8, CvType.CV_8U)
+                return u8
+            } finally {
+                clamped.release()
+                gray.release()
+            }
+        }
+        return gray
+    }
+
+    private fun readContinuousU8(mat: Mat): ByteArray {
+        val h = mat.rows()
+        val w = mat.cols()
+        val out = ByteArray(h * w)
+        if (mat.isContinuous) {
+            mat.get(0, 0, out)
+        } else {
+            val row = ByteArray(w)
+            for (y in 0 until h) {
+                mat.get(y, 0, row)
+                row.copyInto(out, y * w)
+            }
+        }
+        return out
+    }
+
+    private fun readContinuousI16(mat: Mat): ShortArray {
+        val h = mat.rows()
+        val w = mat.cols()
+        val out = ShortArray(h * w)
+        if (mat.isContinuous) {
+            mat.get(0, 0, out)
+        } else {
+            val row = ShortArray(w)
+            for (y in 0 until h) {
+                mat.get(y, 0, row)
+                row.copyInto(out, y * w)
+            }
+        }
+        return out
+    }
+
+    private fun medianSorted(sorted: List<Double>): Double {
+        val n = sorted.size
+        return if (n % 2 == 1) sorted[n / 2] else (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0
+    }
+
+    private fun extractQuads(
+        segm: List<List<Pt>>?,
+        preBordersGeom: Chain?,
+    ): Pair<List<List<Pt>>, List<List<Pt>>> {
+        val quadsRot = ArrayList<List<Pt>>()
+        val quadsOrig = ArrayList<List<Pt>>()
+        if (segm.isNullOrEmpty()) return quadsRot to quadsOrig
+        for (contour in segm) {
+            if (contour.size < 4) continue
+            val q = Geometry.extractQuad(contour) ?: continue
+            val qOrd = Geometry.orderPoints(q) ?: continue
+            quadsRot += qOrd
+            if (preBordersGeom != null) {
+                val qO = preBordersGeom.toInput(qOrd)
+                if (qO != null) {
+                    Geometry.orderPoints(qO)?.let { quadsOrig += it }
+                }
+            }
+        }
+        return quadsRot to quadsOrig
+    }
+
+    internal fun quadPerspectiveMetrics(quad: List<Pt>): Pair<Double, Double> {
+        val q = Geometry.orderPoints(quad) ?: return 0.0 to 1.0
+        val edges = DoubleArray(4) { i ->
+            val a = q[i]
+            val b = q[(i + 1) % 4]
+            hypot(b.x - a.x, b.y - a.y)
+        }
+        val eps = 1e-6
+        val r02 = max(edges[0] / max(edges[2], eps), edges[2] / max(edges[0], eps))
+        val r13 = max(edges[1] / max(edges[3], eps), edges[3] / max(edges[1], eps))
+        val oppEdgeRatio = max(r02, r13)
+
+        var maxAngleDev = 0.0
+        for (i in 0 until 4) {
+            val pPrev = q[(i + 3) % 4]
+            val pCur = q[i]
+            val pNext = q[(i + 1) % 4]
+            val ux = pPrev.x - pCur.x
+            val uy = pPrev.y - pCur.y
+            val vx = pNext.x - pCur.x
+            val vy = pNext.y - pCur.y
+            val nu = hypot(ux, uy)
+            val nv = hypot(vx, vy)
+            val angle = if (nu < eps || nv < eps) {
+                0.0
+            } else {
+                val cosA = ((ux * vx + uy * vy) / (nu * nv)).coerceIn(-1.0, 1.0)
+                Math.toDegrees(acos(cosA))
+            }
+            maxAngleDev = max(maxAngleDev, abs(angle - 90.0))
+        }
+        return maxAngleDev to oppEdgeRatio
+    }
+
+    internal fun clippedEdgesCount(quad: List<Pt>, fw: Int, fh: Int, tolPx: Double): Int {
+        if (quad.size != 4) return 0
+        var nEdges = 0
+        for (i in 0 until 4) {
+            val (x1, y1) = quad[i]
+            val (x2, y2) = quad[(i + 1) % 4]
+            val sameBorder =
+                (x1 <= tolPx && x2 <= tolPx) ||
+                    (y1 <= tolPx && y2 <= tolPx) ||
+                    ((fw - x1) <= tolPx && (fw - x2) <= tolPx) ||
+                    ((fh - y1) <= tolPx && (fh - y2) <= tolPx)
+            if (sameBorder) nEdges++
+        }
+        return nEdges
+    }
+
+    private fun reason(code: String, severity: String, value: Double, threshold: Double): QualityGateReason =
+        QualityGateReason(
+            code = code,
+            severity = severity,
+            value = PyNum.roundDecimal(value, 4),
+            threshold = PyNum.roundDecimal(threshold, 4),
+        )
+}

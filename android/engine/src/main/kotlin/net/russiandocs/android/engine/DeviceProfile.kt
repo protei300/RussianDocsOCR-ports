@@ -107,7 +107,7 @@ public class ProgressStageSink(
         val mapped = when {
             stage == "documents" -> 0.14f to "Поиск документа в кадре..."
             stage == "doctype.label" -> 0.28f to "Определение типа и поворота..."
-            stage == "quality" -> 0.42f to "Проверка качества и подлинности..."
+            stage == "quality" -> 0.42f to "Проверка качества..."
             stage == "borders.segments" -> 0.56f to "Выравнивание границ документа..."
             stage == "fields.bbox" -> 0.70f to "Поиск текстовых полей..."
             stage.startsWith("words.") -> 0.78f to "Разбиение полей на слова..."

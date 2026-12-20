@@ -43,6 +43,7 @@ type Recognizer struct {
 	blur            *modules.Blur
 	printSpoof      *modules.Spoofing
 	lcdSpoof        *modules.Spoofing
+	qualityNet      *modules.QualityNet
 	borders         *modules.DocDetector
 	deskewer        *modules.DocDeskewer
 	fields          *modules.TextFieldsDetector
@@ -106,6 +107,10 @@ type RunOptions struct {
 	// pixels in the heap until the block is reused. The caller wipes the returned Results
 	// with Wipe. Off by default: it costs a pass over each buffer and nothing else needs it.
 	Scrub bool
+	// QualityGateMode controls the Layer B document suitability gate right after deskew:
+	// "" or "warn" (default) attaches Results.QualityGate without blocking OCR; "reject"
+	// stops before TextFields/OCR when status == "reject"; "off" skips evaluation.
+	QualityGateMode string
 }
 
 // Results is everything one run produced.
@@ -118,8 +123,9 @@ type Results struct {
 	Angle           int
 	AngleConfidence float64
 
-	Quality  map[string]any
-	Timings  map[string]float64
+	Quality     map[string]any
+	QualityGate *QualityGateResult
+	Timings     map[string]float64
 	Segments [][]imaging.Point
 	Boxes    []postprocess.Box
 	// Ocr maps field name to the joined value; Words keeps the per-field word lists that
@@ -289,6 +295,13 @@ func NewRecognizer(opts RecognizerOptions) (*Recognizer, error) {
 	step(func() (e error) { r.blur, e = modules.NewBlur(root, paths, f, dev, qualTh); return })
 	step(func() (e error) { r.printSpoof, e = modules.NewPrintSpoofing(root, paths, f, dev, qualTh); return })
 	step(func() (e error) { r.lcdSpoof, e = modules.NewLCDSpoofing(root, paths, f, dev, qualTh); return })
+	// QualityNet v2 is optional (absent in models-v19 and older): nil falls back to the
+	// deterministic 12-cell Reblur physics kernel inside QualityGate.
+	qnTh := th
+	if dev == inference.CPU && (qnTh <= 0 || qnTh > 2) {
+		qnTh = 2
+	}
+	step(func() (e error) { r.qualityNet, e = modules.OpenQualityNetOrNull(root, paths, f, dev, qnTh); return })
 	step(func() (e error) { r.borders, e = modules.NewDocDetector(root, paths, f, dev, th); return })
 	step(func() (e error) { r.fields, e = modules.NewTextFieldsDetector(root, paths, f, dev, th); return })
 	if r.doctype != nil && r.doctype.MigrationEnabled() {
@@ -338,6 +351,9 @@ func (r *Recognizer) Close() error {
 	}
 	if r.lcdSpoof != nil {
 		closers = append(closers, r.lcdSpoof.Close)
+	}
+	if r.qualityNet != nil {
+		closers = append(closers, r.qualityNet.Close)
 	}
 	if r.borders != nil {
 		closers = append(closers, r.borders.Close)
@@ -456,6 +472,9 @@ func (r *Recognizer) runOn(src imaging.Image, opts RunOptions, all bool) ([]*Res
 	}
 	if opts.ImgSize <= 0 {
 		opts.ImgSize = 1500
+	}
+	if _, err := NormalizeQualityGateMode(opts.QualityGateMode); err != nil {
+		return nil, err
 	}
 	timings := NewTimings()
 
@@ -866,6 +885,51 @@ func (r *Recognizer) readDocument(src imaging.Image, documents []modules.Documen
 	if opts.UpTo == "deskew.canvas" {
 		out.Timings = timings.Report()
 		return out, nil
+	}
+
+	// ---- Layer B quality gate (post-deskew, pre-TextFields) ---------------
+	// Default mode "warn" attaches out.QualityGate and never blocks OCR or alters
+	// out.Quality / conformance stages. Mode "reject" stops before TextFields when
+	// status == "reject"; mode "off" skips evaluation completely.
+	qgMode, err := NormalizeQualityGateMode(opts.QualityGateMode)
+	if err != nil {
+		return fail(err)
+	}
+	if qgMode != QualityGateModeOff {
+		var qnRes *modules.QualityNetResult
+		if r.qualityNet != nil {
+			res, qerr := r.qualityNet.Predict(deskewed)
+			if qerr != nil {
+				return fail(qerr)
+			}
+			qnRes = &res
+		}
+		var docBox *[4]float64
+		if out.DocumentIndex >= 0 && out.DocumentIndex < len(documents) {
+			d := documents[out.DocumentIndex]
+			b := [4]float64{d.X1, d.Y1, d.X2, d.Y2}
+			docBox = &b
+		}
+		docConf := meta.DocTypeConfidence
+		qg, qgErr := EvaluateQualityGate(QualityGateInput{
+			DocImg:        deskewed,
+			FrameH:        src.Height(),
+			FrameW:        src.Width(),
+			DocumentBox:   docBox,
+			Segments:      out.Segments,
+			PreBordersGeo: preBordersGeo,
+			DocConf:       &docConf,
+			QualityNet:    qnRes,
+			Mode:          qgMode,
+		})
+		if qgErr != nil {
+			return fail(qgErr)
+		}
+		out.QualityGate = qg
+		if qg.Stopped {
+			out.Timings = timings.Report()
+			return out, nil
+		}
 	}
 
 	// ---- stage: fields.bbox -----------------------------------------------

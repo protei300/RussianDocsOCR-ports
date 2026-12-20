@@ -251,6 +251,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                                         normalizedDates = finalNormalized,
                                         fieldChecks = HashMap(res.fieldChecks),
                                         quality = LinkedHashMap(res.quality),
+                                        qualityGate = res.qualityGate,
                                         leasingDetected = res.leasing?.get("leasing") == true,
                                         stamps = stamps,
                                         previewBitmap = canvasPreview ?: inputThumb,
