@@ -140,14 +140,14 @@ class ActivePadCaptureTest {
         val rSat = smSat.onFrame(makeFrame(860L, 110.0))!!
         assertEquals(ActivePadStatus.INCONCLUSIVE_SATURATED, rSat.status)
 
-        // 4. Hard 1500 ms timeout while torch is ON must unconditionally turn torch OFF and unlock AE
+        // 4. Hard timeout while torch is ON must unconditionally turn torch OFF and unlock AE
         val hwTo = FakeHardware()
         val smTo = ActivePadStateMachine(hwTo)
         smTo.start(1000L)
         smTo.onFrame(makeFrame(1050L, 110.0))
         smTo.onFrame(makeFrame(1100L, 110.0))
         assertTrue(hwTo.torchOn)
-        val rTo = smTo.onFrame(makeFrame(2501L, 150.0))!!
+        val rTo = smTo.onFrame(makeFrame(2701L, 150.0))!!
         assertEquals(ActivePadStatus.INCONCLUSIVE_TIMEOUT, rTo.status)
         assertFalse(hwTo.torchOn)
         assertFalse(hwTo.aeLocked)

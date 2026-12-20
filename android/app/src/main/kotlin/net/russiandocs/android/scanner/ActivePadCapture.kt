@@ -55,8 +55,9 @@ interface ActivePadHardware {
 }
 
 data class ActivePadConfig(
-    val maxDurationMs: Long = 1500L,
-    val exposureSettleMs: Long = 220L,
+    val maxDurationMs: Long = 1600L,
+    val exposureSettleMaxMs: Long = 500L,
+    val exposureStableMad: Double = 4.0,
     val torchSettleMs: Long = 350L,
     val recoverySettleMs: Long = 280L,
     val gridRows: Int = 6,
@@ -195,6 +196,7 @@ class ActivePadStateMachine(
 
     private var startMs: Long = 0L
     private var lockAppliedAtMs: Long? = null
+    private var settlePrevFrame: LumaGridFrame? = null
     private var torchOnAtMs: Long = 0L
     private var torchOffAtMs: Long = 0L
     private var torchActive: Boolean = false
@@ -264,9 +266,9 @@ class ActivePadStateMachine(
         return try {
             when (state) {
                 ActivePadState.BASELINE -> {
-                    // If manual exposure is supported, lock to the first frame's (exp, iso) and let
-                    // the ISP settle for exposureSettleMs BEFORE recording OFF1/OFF2 so all 5 frames
-                    // share the exact same manual ISP pipeline.
+                    // If manual exposure is supported, lock to the first frame's (exp, iso) and wait
+                    // adaptively until consecutive frames stabilize (|f[t] - f[t-1]| <= 4.0) so any
+                    // OEM's ISP HDR/digital-gain ramp finishes before OFF1/OFF2 are recorded.
                     if (lockAppliedAtMs == null && off1 == null) {
                         val exp = frame.exposureTimeNs
                         val sens = frame.iso
@@ -276,13 +278,31 @@ class ActivePadStateMachine(
                                 manualIso = sens
                                 exposureOverridden = true
                                 lockAppliedAtMs = frame.timestampMs
+                                settlePrevFrame = frame
                                 return null
                             }
                         }
                     }
                     val lockedAt = lockAppliedAtMs
-                    if (lockedAt != null && frame.timestampMs - lockedAt < config.exposureSettleMs) {
-                        return null
+                    if (lockedAt != null && off1 == null) {
+                        val sinceLock = frame.timestampMs - lockedAt
+                        val prev = settlePrevFrame
+                        settlePrevFrame = frame
+                        val stepMad = if (prev != null) frameMad(prev, frame) else Double.POSITIVE_INFINITY
+                        val stable = sinceLock >= 80L && stepMad <= config.exposureStableMad
+                        if (!stable && sinceLock < config.exposureSettleMaxMs) {
+                            return null
+                        }
+                        // Both prev (settled) and current frame form a clean, drift-free OFF1/OFF2 pair
+                        if (stable && prev != null && sinceLock >= 120L) {
+                            off1 = prev
+                            off2 = frame
+                            hardware.setTorch(true)
+                            torchActive = true
+                            torchOnAtMs = frame.timestampMs
+                            state = ActivePadState.TORCH_SETTLE
+                            return null
+                        }
                     }
                     if (off1 == null) {
                         off1 = frame
@@ -516,8 +536,19 @@ class ActivePadStateMachine(
         on2 = null
         off3 = null
         lockAppliedAtMs = null
+        settlePrevFrame = null
         manualExpNs = null
         manualIso = null
+    }
+
+    private fun frameMad(a: LumaGridFrame, b: LumaGridFrame): Double {
+        val n = min(a.windowCount, b.windowCount)
+        if (n <= 0) return Double.POSITIVE_INFINITY
+        val diffs = ArrayList<Double>(n)
+        for (i in 0 until n) {
+            diffs += abs(b.windowMean[i] - a.windowMean[i])
+        }
+        return median(diffs)
     }
 
     private fun median(values: List<Double>): Double {
