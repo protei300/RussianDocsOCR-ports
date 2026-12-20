@@ -56,8 +56,9 @@ interface ActivePadHardware {
 
 data class ActivePadConfig(
     val maxDurationMs: Long = 1500L,
-    val torchSettleMs: Long = 180L,
-    val recoverySettleMs: Long = 150L,
+    val exposureSettleMs: Long = 120L,
+    val torchSettleMs: Long = 350L,
+    val recoverySettleMs: Long = 280L,
     val gridRows: Int = 6,
     val gridCols: Int = 6,
     val maxOffOffMad: Double = 8.0,
@@ -76,6 +77,7 @@ data class LumaGridFrame(
     val windowClipped: BooleanArray,
     val exposureTimeNs: Long? = null,
     val iso: Int? = null,
+    val flashFired: Boolean? = null,
 ) {
     val windowCount: Int get() = rows * cols
 
@@ -130,12 +132,13 @@ object ActivePadSampler {
         clipFracLimit: Double = 0.20,
         exposureTimeNs: Long? = null,
         iso: Int? = null,
+        flashFired: Boolean? = null,
     ): LumaGridFrame {
         val totalWin = rows * cols
         val means = DoubleArray(totalWin)
         val clipped = BooleanArray(totalWin)
         if (width <= 0 || height <= 0 || rowStride <= 0 || pixelStride <= 0) {
-            return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso)
+            return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso, flashFired)
         }
         val limit = yPlane.limit()
         val xStart = (width * 0.15).toInt().coerceIn(0, width - 1)
@@ -178,7 +181,7 @@ object ActivePadSampler {
                 }
             }
         }
-        return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso)
+        return LumaGridFrame(timestampMs, rows, cols, means, clipped, exposureTimeNs, iso, flashFired)
     }
 }
 
@@ -190,6 +193,7 @@ class ActivePadStateMachine(
         private set
 
     private var startMs: Long = 0L
+    private var lockAppliedAtMs: Long? = null
     private var torchOnAtMs: Long = 0L
     private var torchOffAtMs: Long = 0L
     private var torchActive: Boolean = false
@@ -259,9 +263,10 @@ class ActivePadStateMachine(
         return try {
             when (state) {
                 ActivePadState.BASELINE -> {
-                    if (off1 == null) {
-                        off1 = frame
-                        // Lock manual exposure to OFF1's actual Camera2 (exp, iso) if supported
+                    // If manual exposure is supported, lock to the first frame's (exp, iso) and let
+                    // the ISP settle for exposureSettleMs BEFORE recording OFF1/OFF2 so all 5 frames
+                    // share the exact same manual ISP pipeline.
+                    if (lockAppliedAtMs == null && off1 == null) {
                         val exp = frame.exposureTimeNs
                         val sens = frame.iso
                         if (exp != null && exp > 0L && sens != null && sens > 0) {
@@ -269,46 +274,60 @@ class ActivePadStateMachine(
                                 manualExpNs = exp
                                 manualIso = sens
                                 exposureOverridden = true
+                                lockAppliedAtMs = frame.timestampMs
+                                return null
                             }
                         }
+                    }
+                    val lockedAt = lockAppliedAtMs
+                    if (lockedAt != null && frame.timestampMs - lockedAt < config.exposureSettleMs) {
+                        return null
+                    }
+                    if (off1 == null) {
+                        off1 = frame
                         null
                     } else {
                         off2 = frame
                         hardware.setTorch(true)
                         torchActive = true
-                        // Re-assert manual exposure after enableTorch in case OEM reset 3A
-                        val mExp = manualExpNs
-                        val mIso = manualIso
-                        if (mExp != null && mIso != null) {
-                            hardware.lockManualExposure(mExp, mIso)
-                        }
                         torchOnAtMs = frame.timestampMs
                         state = ActivePadState.TORCH_SETTLE
                         null
                     }
                 }
                 ActivePadState.TORCH_SETTLE -> {
-                    if (frame.timestampMs - torchOnAtMs >= config.torchSettleMs) {
+                    val sinceOn = frame.timestampMs - torchOnAtMs
+                    val settled = when (frame.flashFired) {
+                        true -> sinceOn >= 40L
+                        false -> false
+                        null -> sinceOn >= config.torchSettleMs
+                    }
+                    if (settled) {
                         on1 = frame
                         state = ActivePadState.MEASURE_ON
                     }
                     null
                 }
                 ActivePadState.MEASURE_ON -> {
+                    if (frame.flashFired == false) {
+                        // Ignore a glitch frame if torch already dropped unexpectedly
+                        return null
+                    }
                     on2 = frame
                     hardware.setTorch(false)
                     torchActive = false
-                    val mExp = manualExpNs
-                    val mIso = manualIso
-                    if (mExp != null && mIso != null) {
-                        hardware.lockManualExposure(mExp, mIso)
-                    }
                     torchOffAtMs = frame.timestampMs
                     state = ActivePadState.RECOVERY
                     null
                 }
                 ActivePadState.RECOVERY -> {
-                    if (frame.timestampMs - torchOffAtMs >= config.recoverySettleMs) {
+                    val sinceOff = frame.timestampMs - torchOffAtMs
+                    val recovered = when (frame.flashFired) {
+                        false -> sinceOff >= 60L
+                        true -> false
+                        null -> sinceOff >= config.recoverySettleMs
+                    }
+                    if (recovered) {
                         off3 = frame
                         state = ActivePadState.DECIDE
                         val result = evaluateBurst(frame.timestampMs)
@@ -483,6 +502,7 @@ class ActivePadStateMachine(
         on1 = null
         on2 = null
         off3 = null
+        lockAppliedAtMs = null
         manualExpNs = null
         manualIso = null
     }

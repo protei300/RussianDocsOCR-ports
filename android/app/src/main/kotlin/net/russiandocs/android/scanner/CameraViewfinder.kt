@@ -238,6 +238,7 @@ private data class Camera2FrameMeta(
     val sensorTimestampNs: Long,
     val exposureTimeNs: Long?,
     val iso: Int?,
+    val flashFired: Boolean?,
 )
 
 private class Camera2ExposureRing {
@@ -247,8 +248,8 @@ private class Camera2ExposureRing {
     @Volatile
     private var latest: Camera2FrameMeta? = null
 
-    fun record(sensorTsNs: Long, expNs: Long?, iso: Int?) {
-        val m = Camera2FrameMeta(sensorTsNs, expNs, iso)
+    fun record(sensorTsNs: Long, expNs: Long?, iso: Int?, flashFired: Boolean?) {
+        val m = Camera2FrameMeta(sensorTsNs, expNs, iso, flashFired)
         latest = m
         synchronized(lock) {
             ring[cursor] = m
@@ -364,7 +365,9 @@ fun DocumentCameraCard(
                                         val ts = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
                                         val exp = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
                                         val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-                                        exposureRing.record(ts, exp, iso)
+                                        val flashState = result.get(CaptureResult.FLASH_STATE)
+                                        val fired = flashState?.let { it == CaptureResult.FLASH_STATE_FIRED }
+                                        exposureRing.record(ts, exp, iso, fired)
                                     }
                                 },
                             )
@@ -386,6 +389,7 @@ fun DocumentCameraCard(
                                                     timestampMs = SystemClock.elapsedRealtime(),
                                                     exposureTimeNs = meta?.exposureTimeNs,
                                                     iso = meta?.iso,
+                                                    flashFired = meta?.flashFired,
                                                 )
                                                 val padResult = padSm.onFrame(grid)
                                                 if (padResult != null) {

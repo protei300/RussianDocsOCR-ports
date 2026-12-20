@@ -56,20 +56,20 @@ class ActivePadCaptureTest {
         assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
         assertTrue(hw.torchOn)
 
-        // Transient frame during settle (< 180 ms) must be skipped
+        // Transient frame during settle (< 350 ms without flashFired metadata) must be skipped
         assertNull(sm.onFrame(makeFrame(1220L, 145.0)))
         assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
 
         // Settled ON1, ON2 with diffuse +42 luma rise and 4 specular-glare cover windows masked out
         val glareWins = setOf(14, 15, 20, 21)
-        assertNull(sm.onFrame(makeFrame(1320L, 152.0, clippedIndices = glareWins)))
+        assertNull(sm.onFrame(makeFrame(1500L, 152.0, clippedIndices = glareWins)))
         assertEquals(ActivePadState.MEASURE_ON, sm.state)
-        assertNull(sm.onFrame(makeFrame(1380L, 153.0, clippedIndices = glareWins)))
+        assertNull(sm.onFrame(makeFrame(1560L, 153.0, clippedIndices = glareWins)))
         assertEquals(ActivePadState.RECOVERY, sm.state)
         assertFalse(hw.torchOn)
 
-        // Recovery OFF3 after >= 120 ms settle
-        val res = sm.onFrame(makeFrame(1540L, 111.5))
+        // Recovery OFF3 after >= 280 ms settle
+        val res = sm.onFrame(makeFrame(1860L, 111.5))
         assertNotNull(res)
         assertEquals(ActivePadStatus.OBSERVED, res!!.status)
         assertEquals(ActivePadState.DONE, sm.state)
@@ -98,9 +98,9 @@ class ActivePadCaptureTest {
         assertNull(sm.start(0L))
         assertNull(sm.onFrame(makeFrame(50L, 140.0)))
         assertNull(sm.onFrame(makeFrame(100L, 140.5)))
-        assertNull(sm.onFrame(makeFrame(300L, 142.0))) // ON1: self-emissive display barely rises
-        assertNull(sm.onFrame(makeFrame(360L, 142.0))) // ON2
-        val res = sm.onFrame(makeFrame(520L, 140.5))!!
+        assertNull(sm.onFrame(makeFrame(480L, 142.0))) // ON1: self-emissive display barely rises
+        assertNull(sm.onFrame(makeFrame(540L, 142.0))) // ON2
+        val res = sm.onFrame(makeFrame(860L, 140.5))!!
         assertEquals(ActivePadStatus.OBSERVED, res.status)
         assertTrue(res.metrics!!.torchDeltaLuma < 3.0)
     }
@@ -121,9 +121,9 @@ class ActivePadCaptureTest {
         smMot.start(0L)
         smMot.onFrame(makeFrame(50L, 100.0))
         smMot.onFrame(makeFrame(100L, 125.0)) // 25 luma jump!
-        smMot.onFrame(makeFrame(300L, 160.0))
-        smMot.onFrame(makeFrame(360L, 161.0))
-        val rMot = smMot.onFrame(makeFrame(520L, 101.0))!!
+        smMot.onFrame(makeFrame(480L, 160.0))
+        smMot.onFrame(makeFrame(540L, 161.0))
+        val rMot = smMot.onFrame(makeFrame(860L, 101.0))!!
         assertEquals(ActivePadStatus.INCONCLUSIVE_MOTION, rMot.status)
         assertFalse(hwMot.torchOn)
         assertFalse(hwMot.aeLocked)
@@ -135,9 +135,9 @@ class ActivePadCaptureTest {
         smSat.onFrame(makeFrame(50L, 110.0))
         smSat.onFrame(makeFrame(100L, 110.5))
         val heavyGlare = (0 until 30).toSet()
-        smSat.onFrame(makeFrame(300L, 150.0, clippedIndices = heavyGlare))
-        smSat.onFrame(makeFrame(360L, 150.0, clippedIndices = heavyGlare))
-        val rSat = smSat.onFrame(makeFrame(520L, 110.0))!!
+        smSat.onFrame(makeFrame(480L, 150.0, clippedIndices = heavyGlare))
+        smSat.onFrame(makeFrame(540L, 150.0, clippedIndices = heavyGlare))
+        val rSat = smSat.onFrame(makeFrame(860L, 110.0))!!
         assertEquals(ActivePadStatus.INCONCLUSIVE_SATURATED, rSat.status)
 
         // 4. Hard 1500 ms timeout while torch is ON must unconditionally turn torch OFF and unlock AE
@@ -210,11 +210,11 @@ class ActivePadCaptureTest {
         smPaper.onFrame(frameWithExp(50L, 120.0, expMs = 30L, iso = 400))  // gain=12000, rad=0.010
         smPaper.onFrame(frameWithExp(100L, 120.2, expMs = 30L, iso = 400))
         // OEM slashed exposure to 10ms, ISO 300 (gain=3000 -> 4x lower gain) while luma stayed 115
-        smPaper.onFrame(frameWithExp(300L, 115.2, expMs = 10L, iso = 300)) // rad=0.0384 -> 3.84x!
-        smPaper.onFrame(frameWithExp(360L, 115.2, expMs = 10L, iso = 300))
+        smPaper.onFrame(frameWithExp(480L, 115.2, expMs = 10L, iso = 300)) // rad=0.0384 -> 3.84x!
+        smPaper.onFrame(frameWithExp(540L, 115.2, expMs = 10L, iso = 300))
         // OFF3 right after torch off still has lowered exposure (gain=3000) -> raw luma drops to 30,
         // but normalized radiance 30 / 3000 = 0.010 matches OFF1 exactly (recovery=1.00x)!
-        val resPaper = smPaper.onFrame(frameWithExp(540L, 30.0, expMs = 10L, iso = 300))!!
+        val resPaper = smPaper.onFrame(frameWithExp(860L, 30.0, expMs = 10L, iso = 300))!!
         assertEquals(ActivePadStatus.OBSERVED, resPaper.status)
         val mp = resPaper.metrics!!
         assertTrue("Expected radianceRatio >= 3.5x on paper, got ${mp.radianceRatio}", (mp.radianceRatio ?: 0.0) >= 3.5)
@@ -227,11 +227,52 @@ class ActivePadCaptureTest {
         smScreen.start(0L)
         smScreen.onFrame(frameWithExp(50L, 140.0, expMs = 30L, iso = 400))
         smScreen.onFrame(frameWithExp(100L, 140.5, expMs = 30L, iso = 400))
-        smScreen.onFrame(frameWithExp(300L, 140.2, expMs = 27L, iso = 400)) // gain 0.9x, rad 1.11x
-        smScreen.onFrame(frameWithExp(360L, 140.2, expMs = 27L, iso = 400))
-        val resScreen = smScreen.onFrame(frameWithExp(540L, 126.0, expMs = 27L, iso = 400))!!
+        smScreen.onFrame(frameWithExp(480L, 140.2, expMs = 27L, iso = 400)) // gain 0.9x, rad 1.11x
+        smScreen.onFrame(frameWithExp(540L, 140.2, expMs = 27L, iso = 400))
+        val resScreen = smScreen.onFrame(frameWithExp(860L, 126.0, expMs = 27L, iso = 400))!!
         assertEquals(ActivePadStatus.OBSERVED, resScreen.status)
         val ms = resScreen.metrics!!
         assertTrue("Expected low radianceRatio <= 1.25x on screen, got ${ms.radianceRatio}", (ms.radianceRatio ?: 9.0) <= 1.25)
+    }
+
+    @Test
+    fun waitsForActualCamera2FlashFiredBeforeMeasuringOnAndFlashOffBeforeRecovery() {
+        val hw = FakeHardware()
+        val sm = ActivePadStateMachine(hw)
+        fun f(ts: Long, luma: Double, fired: Boolean) = LumaGridFrame(
+            timestampMs = ts,
+            rows = 6,
+            cols = 6,
+            windowMean = DoubleArray(36) { luma },
+            windowClipped = BooleanArray(36) { false },
+            exposureTimeNs = 20_000_000L,
+            iso = 200,
+            flashFired = fired,
+        )
+
+        sm.start(0L)
+        sm.onFrame(f(40L, 100.0, fired = false)) // OFF1
+        sm.onFrame(f(80L, 100.5, fired = false)) // OFF2 -> torch requested
+        assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
+
+        // Slow LED ramp: at +220 ms flashFired is STILL false -> must NOT enter MEASURE_ON!
+        assertNull(sm.onFrame(f(300L, 100.0, fired = false)))
+        assertEquals(ActivePadState.TORCH_SETTLE, sm.state)
+
+        // At +280 ms LED actually fires -> enters MEASURE_ON and captures ON1, ON2
+        assertNull(sm.onFrame(f(360L, 185.0, fired = true)))
+        assertEquals(ActivePadState.MEASURE_ON, sm.state)
+        assertNull(sm.onFrame(f(400L, 186.0, fired = true)))
+        assertEquals(ActivePadState.RECOVERY, sm.state)
+
+        // Slow LED shutoff: at +80 ms flashFired is STILL true -> must NOT capture OFF3 yet!
+        assertNull(sm.onFrame(f(480L, 184.0, fired = true)))
+        assertEquals(ActivePadState.RECOVERY, sm.state)
+
+        // At +140 ms LED is actually off -> captures OFF3 and completes!
+        val res = sm.onFrame(f(540L, 100.5, fired = false))!!
+        assertEquals(ActivePadStatus.OBSERVED, res.status)
+        assertTrue((res.metrics!!.radianceRatio ?: 0.0) >= 1.8)
+        assertEquals(1.0, res.metrics!!.recoveryRadianceRatio ?: 0.0, 0.05)
     }
 }
