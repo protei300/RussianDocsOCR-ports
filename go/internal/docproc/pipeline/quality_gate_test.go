@@ -134,18 +134,19 @@ func TestU8HistStatsAndLaplacian(t *testing.T) {
 	}
 
 	// 3x3 single center impulse 100 with REFLECT_101:
+	// edge midpoints reflect the center pixel (2 neighbors = 100 each), so:
 	// laplacian grid = [
-	//   [  0, 100,   0],
-	//   [100,-400, 100],
-	//   [  0, 100,   0],
-	// ] -> mean=0, sum(sq)=4*100^2 + 400^2 = 200000, var = 200000 / 9
+	//   [  0,  200,   0],
+	//   [200, -400, 200],
+	//   [  0,  200,   0],
+	// ] -> mean=400/9, E[x^2]=320000/9, var = 2720000/81
 	imp := []byte{
 		0, 0, 0,
 		0, 100, 0,
 		0, 0, 0,
 	}
 	gotLap := laplacianVar3x3Reflect101(imp, 3, 3)
-	wantLap := 200000.0 / 9.0
+	wantLap := 2720000.0 / 81.0
 	if math.Abs(gotLap-wantLap) > 1e-9 {
 		t.Fatalf("impulse laplacian var = %v, want %v", gotLap, wantLap)
 	}
@@ -374,7 +375,7 @@ func TestSummarizeQualityNetOutputs(t *testing.T) {
 	}
 	infoVals := []float32{0.1, 0.2, 0.4, 0.6, 0.8}
 	for i := 0; i < 5; i++ {
-		idx := i
+		idx := (i/4)*g + (i % 4)
 		spatial[idx] = 0.5
 		spatial[plane+idx] = infoVals[i]
 		spatial[2*plane+idx] = float32(i) * 0.2
@@ -389,7 +390,8 @@ func TestSummarizeQualityNetOutputs(t *testing.T) {
 
 	// Fewer than 4 info cells -> falls back to all valid cells (16).
 	for i := 0; i < 5; i++ {
-		spatial[i] = 0.0
+		idx := (i/4)*g + (i % 4)
+		spatial[idx] = 0.0
 	}
 	spatial[0] = 0.9
 	spatial[1] = 0.9

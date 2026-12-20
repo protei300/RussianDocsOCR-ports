@@ -196,6 +196,7 @@ class QualityGateTest {
                 docImg = doc,
                 frameShape = 600 to 800,
                 segm = listOf(clippedQuad),
+                preBordersGeom = net.russiandocs.docproc.geometry.Chain(emptyList()),
                 docConf = 0.95,
                 qualityNet = QualityNetResult(valid = true, blurRisk = 0.05, blurP90 = 0.08, glareRisk = 0.05, glareMax = 0.08, infoCells = 50),
                 mode = "warn",
