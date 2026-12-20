@@ -87,6 +87,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -239,7 +240,18 @@ fun ScanHomeScreen(
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val homeContext = LocalContext.current
     var lastPadResult by remember { mutableStateOf<ActivePadResult?>(null) }
+    var lastSavedNote by remember { mutableStateOf<String?>(null) }
+    var corpusCounts by remember {
+        mutableStateOf(
+            if (showDiagnostics) {
+                PadCorpusCollector.countSamples(PadCorpusCollector.defaultRootDir(homeContext))
+            } else {
+                PadCorpusCounts(0, 0)
+            },
+        )
+    }
 
     Column(
         modifier = modifier
@@ -288,11 +300,48 @@ fun ScanHomeScreen(
             onPhotoCaptured = onPhotoCaptured,
             onCameraError = onCameraError,
             showAdminPadTest = showDiagnostics,
-            onActivePadResult = { lastPadResult = it },
+            onActivePadResult = {
+                lastPadResult = it
+                lastSavedNote = null
+            },
+            onPadSampleSaved = { saved ->
+                corpusCounts = saved.counts
+                val kind = if (saved.label == PadCorpusCollector.LABEL_GENUINE) "Оригинал" else "Экран"
+                lastSavedNote = "Сохранено ($kind, ${saved.jpegBytes / 1024} КБ)"
+            },
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
         )
+
+        if (showDiagnostics) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedButton(
+                    onClick = { cameraController.capturePadSample(PadCorpusCollector.LABEL_GENUINE) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("+ Оригинал (${corpusCounts.genuine})", style = MaterialTheme.typography.labelMedium)
+                }
+                OutlinedButton(
+                    onClick = { cameraController.capturePadSample(PadCorpusCollector.LABEL_SCREEN) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(40.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text("+ Экран (${corpusCounts.screen})", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
 
         if (showDiagnostics && lastPadResult != null) {
             val padRes = lastPadResult!!
@@ -307,14 +356,27 @@ fun ScanHomeScreen(
                         .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = formatActivePadSummary(padRes),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = formatActivePadSummary(padRes),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        val note = lastSavedNote
+                        if (note != null) {
+                            Text(
+                                text = note,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
                     TextButton(
-                        onClick = { lastPadResult = null },
+                        onClick = {
+                            lastPadResult = null
+                            lastSavedNote = null
+                        },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                     ) {
                         Text("×")

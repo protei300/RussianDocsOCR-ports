@@ -55,17 +55,19 @@ interface ActivePadHardware {
 }
 
 data class ActivePadConfig(
-    val maxDurationMs: Long = 1600L,
+    val maxDurationMs: Long = 1800L,
     val exposureSettleMaxMs: Long = 500L,
     val exposureStableMad: Double = 4.0,
     val torchSettleMs: Long = 350L,
-    val recoverySettleMs: Long = 280L,
+    val recoverySettleMinMs: Long = 120L,
+    val recoverySettleMaxMs: Long = 420L,
+    val recoverySettleFallbackMs: Long = 300L,
     val gridRows: Int = 6,
     val gridCols: Int = 6,
     val maxOffOffMad: Double = 8.0,
     val maxOnOnMad: Double = 10.0,
-    val maxRecoveryError: Double = 10.0,
-    val maxRecoveryRadianceDev: Double = 0.25,
+    val maxRecoveryError: Double = 12.0,
+    val maxRecoveryRadianceDev: Double = 0.30,
     val specularMaskLuma: Double = 242.0,
     val minValidWindows: Int = 8,
 )
@@ -104,15 +106,25 @@ data class ActivePadMetrics(
     val clippedOnFraction: Double,
     val radianceRatio: Double? = null,
     val symmetricRadianceRatio: Double? = null,
+    val postTorchRatio: Double? = null,
     val recoveryRadianceRatio: Double? = null,
     val gainRatioOnOff: Double? = null,
     val exposureLocked: Boolean? = null,
+)
+
+data class ActivePadBurstSnapshot(
+    val off1: LumaGridFrame,
+    val off2: LumaGridFrame,
+    val on1: LumaGridFrame,
+    val on2: LumaGridFrame,
+    val off3: LumaGridFrame,
 )
 
 data class ActivePadResult(
     val status: ActivePadStatus,
     val metrics: ActivePadMetrics?,
     val reason: String,
+    val burst: ActivePadBurstSnapshot? = null,
 )
 
 object ActivePadSampler {
@@ -197,6 +209,7 @@ class ActivePadStateMachine(
     private var startMs: Long = 0L
     private var lockAppliedAtMs: Long? = null
     private var settlePrevFrame: LumaGridFrame? = null
+    private var recoveryPrevFrame: LumaGridFrame? = null
     private var torchOnAtMs: Long = 0L
     private var torchOffAtMs: Long = 0L
     private var torchActive: Boolean = false
@@ -344,9 +357,18 @@ class ActivePadStateMachine(
                 ActivePadState.RECOVERY -> {
                     val sinceOff = frame.timestampMs - torchOffAtMs
                     val recovered = when (frame.flashFired) {
-                        false -> sinceOff >= 60L
-                        true -> false
-                        null -> sinceOff >= config.recoverySettleMs
+                        true -> {
+                            recoveryPrevFrame = null
+                            false
+                        }
+                        false -> {
+                            val prev = recoveryPrevFrame
+                            recoveryPrevFrame = frame
+                            val stepMad = if (prev != null) frameMad(prev, frame) else Double.POSITIVE_INFINITY
+                            (sinceOff >= config.recoverySettleMinMs && stepMad <= config.exposureStableMad) ||
+                                sinceOff >= config.recoverySettleMaxMs
+                        }
+                        null -> sinceOff >= config.recoverySettleFallbackMs
                     }
                     if (recovered) {
                         off3 = frame
@@ -396,6 +418,7 @@ class ActivePadStateMachine(
         val recDiffs = ArrayList<Double>(n)
         val radRatios = ArrayList<Double>(n)
         val symRadRatios = ArrayList<Double>(n)
+        val postRadRatios = ArrayList<Double>(n)
         val recRadRatios = ArrayList<Double>(n)
         var clippedOnCount = 0
 
@@ -432,6 +455,9 @@ class ActivePadStateMachine(
                 if (radSym > 1e-6) {
                     symRadRatios += (radOn / radSym)
                 }
+                if (radOff3 > 1e-6) {
+                    postRadRatios += (radOn / radOff3)
+                }
             } else {
                 offDiffs += abs(o2 - o1)
                 onDiffs += abs(n2 - n1)
@@ -439,6 +465,9 @@ class ActivePadStateMachine(
                 val onMeanRaw = 0.5 * (n1 + n2)
                 if (baseSym > 1e-3) {
                     symRadRatios += (onMeanRaw / baseSym)
+                }
+                if (o3 > 1e-3) {
+                    postRadRatios += (onMeanRaw / o3)
                 }
             }
             val baseMean = 0.5 * (o1 + o2)
@@ -457,6 +486,7 @@ class ActivePadStateMachine(
 
         val radRatio = if (hasGainMeta && radRatios.isNotEmpty()) median(radRatios) else null
         val symRadRatio = if (symRadRatios.isNotEmpty()) median(symRadRatios) else null
+        val postRadRatio = if (postRadRatios.isNotEmpty()) median(postRadRatios) else null
         val recRadRatio = if (hasGainMeta && recRadRatios.isNotEmpty()) median(recRadRatios) else null
         val gainRatio = if (gOff1 != null && gOff2 != null && gOn1 != null && gOn2 != null) {
             (0.5 * (gOn1 + gOn2)) / (0.5 * (gOff1 + gOff2))
@@ -477,10 +507,12 @@ class ActivePadStateMachine(
             clippedOnFraction = clippedFrac,
             radianceRatio = radRatio,
             symmetricRadianceRatio = symRadRatio,
+            postTorchRatio = postRadRatio,
             recoveryRadianceRatio = recRadRatio,
             gainRatioOnOff = gainRatio,
             exposureLocked = expLocked,
         )
+        val snapshot = ActivePadBurstSnapshot(fOff1, fOff2, fOn1, fOn2, fOff3)
 
         val recoveryFailed = if (recRadRatio != null) {
             abs(recRadRatio - 1.0) > config.maxRecoveryRadianceDev
@@ -493,11 +525,13 @@ class ActivePadStateMachine(
                 status = ActivePadStatus.INCONCLUSIVE_SATURATED,
                 metrics = metrics,
                 reason = "Слишком много окон перекрыто бликом ($validCount/$n пригодных)",
+                burst = snapshot,
             )
             offMad > config.maxOffOffMad || onMad > config.maxOnOnMad -> ActivePadResult(
                 status = ActivePadStatus.INCONCLUSIVE_MOTION,
                 metrics = metrics,
                 reason = "Сильное движение во время серии (offMad=${"%.1f".format(offMad)}, onMad=${"%.1f".format(onMad)})",
+                burst = snapshot,
             )
             recoveryFailed -> ActivePadResult(
                 status = ActivePadStatus.INCONCLUSIVE_RECOVERY,
@@ -507,11 +541,13 @@ class ActivePadStateMachine(
                 } else {
                     "Экспозиция не вернулась к базовому уровню (recErr=${"%.1f".format(recErr)})"
                 },
+                burst = snapshot,
             )
             else -> ActivePadResult(
                 status = ActivePadStatus.OBSERVED,
                 metrics = metrics,
                 reason = "Серия OFF-ON-OFF измерена корректно",
+                burst = snapshot,
             )
         }
     }
@@ -537,6 +573,7 @@ class ActivePadStateMachine(
         off3 = null
         lockAppliedAtMs = null
         settlePrevFrame = null
+        recoveryPrevFrame = null
         manualExpNs = null
         manualIso = null
     }
@@ -563,7 +600,7 @@ fun formatActivePadSummary(result: ActivePadResult): String {
     val m = result.metrics ?: return "PAD: ${result.status.name} · ${result.reason}"
     val sign = if (m.torchDeltaLuma >= 0.0) "+" else ""
     val symPart = m.symmetricRadianceRatio?.let { String.format(java.util.Locale.US, " · sym=%.2fx", it) } ?: ""
-    val radPart = m.radianceRatio?.let { String.format(java.util.Locale.US, " · rad=%.2fx", it) } ?: ""
+    val postPart = m.postTorchRatio?.let { String.format(java.util.Locale.US, " · on/o3=%.2fx", it) } ?: ""
     val gainPart = m.gainRatioOnOff?.let { String.format(java.util.Locale.US, " · gain=%.2fx", it) } ?: ""
     val recPart = m.recoveryRadianceRatio?.let {
         String.format(java.util.Locale.US, " · rec=%.2fx", it)
@@ -573,7 +610,7 @@ fun formatActivePadSummary(result: ActivePadResult): String {
         "PAD=%s%s%s · ΔL=%s%.1f%s · off=%.1f%s · wins=%d/%d · %dms",
         result.status.name,
         symPart,
-        radPart,
+        postPart,
         sign,
         m.torchDeltaLuma,
         gainPart,

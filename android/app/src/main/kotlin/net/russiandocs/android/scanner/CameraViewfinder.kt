@@ -148,6 +148,7 @@ internal fun analyzePreviewYPlane(
 class CameraCaptureController {
     internal var captureAction: (() -> Unit)? = null
     internal var activePadAction: (() -> Unit)? = null
+    internal var capturePadSampleAction: ((String) -> Unit)? = null
 
     fun takePhoto() {
         captureAction?.invoke()
@@ -155,6 +156,10 @@ class CameraCaptureController {
 
     fun runActivePadTest() {
         activePadAction?.invoke()
+    }
+
+    fun capturePadSample(label: String) {
+        capturePadSampleAction?.invoke(label)
     }
 }
 
@@ -182,6 +187,7 @@ private class CameraXActivePadHardware(
                 .setCaptureRequestOption(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
                 .setCaptureRequestOption(CaptureRequest.SENSOR_SENSITIVITY, iso)
                 .setCaptureRequestOption(CaptureRequest.CONTROL_POST_RAW_SENSITIVITY_BOOST, 100)
+                .setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_FAST)
                 .setCaptureRequestOption(
                     CaptureRequest.FLASH_MODE,
                     if (torchRequested) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
@@ -287,6 +293,7 @@ fun DocumentCameraCard(
     onCameraError: (String) -> Unit,
     showAdminPadTest: Boolean = false,
     onActivePadResult: (ActivePadResult) -> Unit = {},
+    onPadSampleSaved: (SavedPadSample) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -299,6 +306,7 @@ fun DocumentCameraCard(
     var liveHint by remember { mutableStateOf<LivePreviewHint?>(null) }
     var padRunning by remember { mutableStateOf(false) }
     val activePadRef = remember { AtomicReference<ActivePadStateMachine?>(null) }
+    val pendingPadSampleRef = remember { AtomicReference<Pair<String, ByteArray>?>(null) }
 
     LaunchedEffect(focusTapOffset) {
         if (focusTapOffset != null) {
@@ -314,6 +322,7 @@ fun DocumentCameraCard(
     DisposableEffect(Unit) {
         onDispose {
             activePadRef.getAndSet(null)?.cancel()
+            pendingPadSampleRef.set(null)
             executor.shutdown()
             analysisExecutor.shutdown()
         }
@@ -395,10 +404,39 @@ fun DocumentCameraCard(
                                                 val padResult = padSm.onFrame(grid)
                                                 if (padResult != null) {
                                                     activePadRef.compareAndSet(padSm, null)
-                                                    ContextCompat.getMainExecutor(context).execute {
-                                                        padRunning = false
-                                                        torchEnabled = false
-                                                        onActivePadResult(padResult)
+                                                    val pending = pendingPadSampleRef.getAndSet(null)
+                                                    if (pending != null) {
+                                                        executor.execute {
+                                                            runCatching {
+                                                                val root = PadCorpusCollector.defaultRootDir(context)
+                                                                PadCorpusCollector.saveSample(
+                                                                    rootDir = root,
+                                                                    label = pending.first,
+                                                                    jpegBytes = pending.second,
+                                                                    padResult = padResult,
+                                                                )
+                                                            }.onSuccess { saved ->
+                                                                ContextCompat.getMainExecutor(context).execute {
+                                                                    padRunning = false
+                                                                    torchEnabled = false
+                                                                    onActivePadResult(padResult)
+                                                                    onPadSampleSaved(saved)
+                                                                }
+                                                            }.onFailure { err ->
+                                                                ContextCompat.getMainExecutor(context).execute {
+                                                                    padRunning = false
+                                                                    torchEnabled = false
+                                                                    onActivePadResult(padResult)
+                                                                    onCameraError("Ошибка сохранения PAD: ${err.message}")
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        ContextCompat.getMainExecutor(context).execute {
+                                                            padRunning = false
+                                                            torchEnabled = false
+                                                            onActivePadResult(padResult)
+                                                        }
                                                     }
                                                 }
                                             } else {
@@ -435,7 +473,7 @@ fun DocumentCameraCard(
                 )
             }
 
-            fun triggerActivePadBurst() {
+            fun triggerActivePadBurst(pendingSample: Pair<String, ByteArray>? = null) {
                 val cam = cameraRef ?: return
                 if (activePadRef.get() != null) return
                 // Ensure baseline starts with torch OFF
@@ -446,15 +484,67 @@ fun DocumentCameraCard(
                 val sm = ActivePadStateMachine(CameraXActivePadHardware(cam))
                 val immediate = sm.start(SystemClock.elapsedRealtime())
                 if (immediate != null) {
-                    onActivePadResult(immediate)
+                    if (pendingSample != null) {
+                        executor.execute {
+                            runCatching {
+                                val root = PadCorpusCollector.defaultRootDir(context)
+                                PadCorpusCollector.saveSample(root, pendingSample.first, pendingSample.second, immediate)
+                            }.onSuccess { saved ->
+                                ContextCompat.getMainExecutor(context).execute {
+                                    padRunning = false
+                                    onActivePadResult(immediate)
+                                    onPadSampleSaved(saved)
+                                }
+                            }
+                        }
+                    } else {
+                        onActivePadResult(immediate)
+                    }
                 } else {
+                    pendingPadSampleRef.set(pendingSample)
                     padRunning = true
                     activePadRef.set(sm)
                 }
             }
 
             DisposableEffect(imageCapture, cameraRef) {
-                controller.activePadAction = { triggerActivePadBurst() }
+                controller.activePadAction = { triggerActivePadBurst(null) }
+                controller.capturePadSampleAction = { label ->
+                    if (!padRunning && activePadRef.get() == null) {
+                        padRunning = true
+                        if (torchEnabled) {
+                            torchEnabled = false
+                            cameraRef?.cameraControl?.enableTorch(false)
+                        }
+                        imageCapture.takePicture(
+                            executor,
+                            object : ImageCapture.OnImageCapturedCallback() {
+                                override fun onCaptureSuccess(image: ImageProxy) {
+                                    try {
+                                        val bytes = imageProxyToJpegBytes(image)
+                                        ContextCompat.getMainExecutor(context).execute {
+                                            triggerActivePadBurst(label to bytes)
+                                        }
+                                    } catch (t: Throwable) {
+                                        ContextCompat.getMainExecutor(context).execute {
+                                            padRunning = false
+                                            onCameraError("Ошибка снимка PAD: ${t.message}")
+                                        }
+                                    } finally {
+                                        image.close()
+                                    }
+                                }
+
+                                override fun onError(exception: ImageCaptureException) {
+                                    ContextCompat.getMainExecutor(context).execute {
+                                        padRunning = false
+                                        onCameraError("Ошибка снимка PAD: ${exception.message}")
+                                    }
+                                }
+                            },
+                        )
+                    }
+                }
                 controller.captureAction = {
                     imageCapture.takePicture(
                         executor,
@@ -485,6 +575,7 @@ fun DocumentCameraCard(
                 onDispose {
                     controller.captureAction = null
                     controller.activePadAction = null
+                    controller.capturePadSampleAction = null
                 }
             }
 
