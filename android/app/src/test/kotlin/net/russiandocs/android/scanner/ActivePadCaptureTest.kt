@@ -272,7 +272,9 @@ class ActivePadCaptureTest {
         // At +140 ms LED is actually off -> captures OFF3 and completes!
         val res = sm.onFrame(f(540L, 100.5, fired = false))!!
         assertEquals(ActivePadStatus.OBSERVED, res.status)
-        assertTrue((res.metrics!!.radianceRatio ?: 0.0) >= 1.8)
-        assertEquals(1.0, res.metrics!!.recoveryRadianceRatio ?: 0.0, 0.05)
+        val m = res.metrics!!
+        assertTrue((m.radianceRatio ?: 0.0) >= 1.8)
+        assertTrue((m.symmetricRadianceRatio ?: 0.0) >= 1.8)
+        assertEquals(1.0, m.recoveryRadianceRatio ?: 0.0, 0.05)
     }
 }

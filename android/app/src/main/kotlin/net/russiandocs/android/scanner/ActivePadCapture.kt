@@ -56,7 +56,7 @@ interface ActivePadHardware {
 
 data class ActivePadConfig(
     val maxDurationMs: Long = 1500L,
-    val exposureSettleMs: Long = 120L,
+    val exposureSettleMs: Long = 220L,
     val torchSettleMs: Long = 350L,
     val recoverySettleMs: Long = 280L,
     val gridRows: Int = 6,
@@ -64,9 +64,9 @@ data class ActivePadConfig(
     val maxOffOffMad: Double = 8.0,
     val maxOnOnMad: Double = 10.0,
     val maxRecoveryError: Double = 10.0,
-    val maxRecoveryRadianceDev: Double = 0.22,
+    val maxRecoveryRadianceDev: Double = 0.25,
     val specularMaskLuma: Double = 242.0,
-    val minValidWindows: Int = 12,
+    val minValidWindows: Int = 8,
 )
 
 data class LumaGridFrame(
@@ -102,6 +102,7 @@ data class ActivePadMetrics(
     val totalWindows: Int,
     val clippedOnFraction: Double,
     val radianceRatio: Double? = null,
+    val symmetricRadianceRatio: Double? = null,
     val recoveryRadianceRatio: Double? = null,
     val gainRatioOnOff: Double? = null,
     val exposureLocked: Boolean? = null,
@@ -374,6 +375,7 @@ class ActivePadStateMachine(
         val deltas = ArrayList<Double>(n)
         val recDiffs = ArrayList<Double>(n)
         val radRatios = ArrayList<Double>(n)
+        val symRadRatios = ArrayList<Double>(n)
         val recRadRatios = ArrayList<Double>(n)
         var clippedOnCount = 0
 
@@ -402,13 +404,22 @@ class ActivePadStateMachine(
                 val radOff = 0.5 * (o1 / gOff1 + o2 / gOff2)
                 val radOn = 0.5 * (n1 / gOn1 + n2 / gOn2)
                 val radOff3 = o3 / gOff3
+                val radSym = 0.5 * (o2 / gOff2 + radOff3)
                 if (radOff > 1e-6) {
                     radRatios += (radOn / radOff)
                     recRadRatios += (radOff3 / (o1 / gOff1).coerceAtLeast(1e-6))
                 }
+                if (radSym > 1e-6) {
+                    symRadRatios += (radOn / radSym)
+                }
             } else {
                 offDiffs += abs(o2 - o1)
                 onDiffs += abs(n2 - n1)
+                val baseSym = 0.5 * (o2 + o3)
+                val onMeanRaw = 0.5 * (n1 + n2)
+                if (baseSym > 1e-3) {
+                    symRadRatios += (onMeanRaw / baseSym)
+                }
             }
             val baseMean = 0.5 * (o1 + o2)
             val onMean = 0.5 * (n1 + n2)
@@ -425,6 +436,7 @@ class ActivePadStateMachine(
         val snr = deltaLuma / max(1.0, offMad)
 
         val radRatio = if (hasGainMeta && radRatios.isNotEmpty()) median(radRatios) else null
+        val symRadRatio = if (symRadRatios.isNotEmpty()) median(symRadRatios) else null
         val recRadRatio = if (hasGainMeta && recRadRatios.isNotEmpty()) median(recRadRatios) else null
         val gainRatio = if (gOff1 != null && gOff2 != null && gOn1 != null && gOn2 != null) {
             (0.5 * (gOn1 + gOn2)) / (0.5 * (gOff1 + gOff2))
@@ -444,6 +456,7 @@ class ActivePadStateMachine(
             totalWindows = n,
             clippedOnFraction = clippedFrac,
             radianceRatio = radRatio,
+            symmetricRadianceRatio = symRadRatio,
             recoveryRadianceRatio = recRadRatio,
             gainRatioOnOff = gainRatio,
             exposureLocked = expLocked,
@@ -518,6 +531,7 @@ class ActivePadStateMachine(
 fun formatActivePadSummary(result: ActivePadResult): String {
     val m = result.metrics ?: return "PAD: ${result.status.name} · ${result.reason}"
     val sign = if (m.torchDeltaLuma >= 0.0) "+" else ""
+    val symPart = m.symmetricRadianceRatio?.let { String.format(java.util.Locale.US, " · sym=%.2fx", it) } ?: ""
     val radPart = m.radianceRatio?.let { String.format(java.util.Locale.US, " · rad=%.2fx", it) } ?: ""
     val gainPart = m.gainRatioOnOff?.let { String.format(java.util.Locale.US, " · gain=%.2fx", it) } ?: ""
     val recPart = m.recoveryRadianceRatio?.let {
@@ -525,8 +539,9 @@ fun formatActivePadSummary(result: ActivePadResult): String {
     } ?: String.format(java.util.Locale.US, " · rec=%.1f", m.recoveryError)
     return String.format(
         java.util.Locale.US,
-        "PAD=%s%s · ΔL=%s%.1f%s · off=%.1f%s · wins=%d/%d · %dms",
+        "PAD=%s%s%s · ΔL=%s%.1f%s · off=%.1f%s · wins=%d/%d · %dms",
         result.status.name,
+        symPart,
         radPart,
         sign,
         m.torchDeltaLuma,
