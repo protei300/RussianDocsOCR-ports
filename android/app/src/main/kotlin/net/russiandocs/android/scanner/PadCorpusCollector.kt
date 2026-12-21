@@ -135,6 +135,7 @@ object PadCorpusCollector {
         sb.append("  \"jpeg_bytes\": ").append(jpegBytes).append(",\n")
         sb.append("  \"active_pad\": {\n")
         sb.append("    \"status\": ").append(q(padResult.status.name)).append(",\n")
+        sb.append("    \"verdict\": ").append(q(padResult.verdict.name)).append(",\n")
         sb.append("    \"reason\": ").append(q(padResult.reason)).append(",\n")
         val m = padResult.metrics
         if (m == null) {
@@ -154,6 +155,7 @@ object PadCorpusCollector {
             sb.append("      \"symmetric_radiance_ratio\": ").append(numOrNull(m.symmetricRadianceRatio)).append(",\n")
             sb.append("      \"post_torch_ratio\": ").append(numOrNull(m.postTorchRatio)).append(",\n")
             sb.append("      \"recovery_radiance_ratio\": ").append(numOrNull(m.recoveryRadianceRatio)).append(",\n")
+            sb.append("      \"off3_settle_mad\": ").append(numOrNull(m.off3SettleMad)).append(",\n")
             sb.append("      \"gain_ratio_on_off\": ").append(numOrNull(m.gainRatioOnOff)).append(",\n")
             sb.append("      \"exposure_locked\": ").append(m.exposureLocked?.toString() ?: "null").append("\n")
             sb.append("    },\n")

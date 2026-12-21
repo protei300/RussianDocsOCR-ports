@@ -46,6 +46,13 @@ enum class ActivePadStatus {
     CANCELLED,
 }
 
+enum class ActivePadVerdict {
+    GENUINE_LIKELY,
+    SCREEN_SUSPECT,
+    UNCERTAIN,
+    INCONCLUSIVE,
+}
+
 interface ActivePadHardware {
     val hasFlashUnit: Boolean
     fun setTorch(enabled: Boolean)
@@ -68,6 +75,8 @@ data class ActivePadConfig(
     val maxOnOnMad: Double = 10.0,
     val maxRecoveryError: Double = 12.0,
     val maxRecoveryRadianceDev: Double = 0.30,
+    val minLtmShiftRecoveryRatio: Double = 0.45,
+    val maxLtmShiftRecoveryRatio: Double = 1.55,
     val specularMaskLuma: Double = 242.0,
     val minValidWindows: Int = 8,
 )
@@ -108,6 +117,7 @@ data class ActivePadMetrics(
     val symmetricRadianceRatio: Double? = null,
     val postTorchRatio: Double? = null,
     val recoveryRadianceRatio: Double? = null,
+    val off3SettleMad: Double? = null,
     val gainRatioOnOff: Double? = null,
     val exposureLocked: Boolean? = null,
 )
@@ -125,6 +135,7 @@ data class ActivePadResult(
     val metrics: ActivePadMetrics?,
     val reason: String,
     val burst: ActivePadBurstSnapshot? = null,
+    val verdict: ActivePadVerdict = classifyActivePadVerdict(status, metrics),
 )
 
 object ActivePadSampler {
@@ -210,6 +221,7 @@ class ActivePadStateMachine(
     private var lockAppliedAtMs: Long? = null
     private var settlePrevFrame: LumaGridFrame? = null
     private var recoveryPrevFrame: LumaGridFrame? = null
+    private var lastRecoveryStepMad: Double? = null
     private var torchOnAtMs: Long = 0L
     private var torchOffAtMs: Long = 0L
     private var torchActive: Boolean = false
@@ -359,12 +371,16 @@ class ActivePadStateMachine(
                     val recovered = when (frame.flashFired) {
                         true -> {
                             recoveryPrevFrame = null
+                            lastRecoveryStepMad = null
                             false
                         }
                         false -> {
                             val prev = recoveryPrevFrame
                             recoveryPrevFrame = frame
                             val stepMad = if (prev != null) frameMad(prev, frame) else Double.POSITIVE_INFINITY
+                            if (prev != null) {
+                                lastRecoveryStepMad = stepMad
+                            }
                             (sinceOff >= config.recoverySettleMinMs && stepMad <= config.exposureStableMad) ||
                                 sinceOff >= config.recoverySettleMaxMs
                         }
@@ -509,13 +525,25 @@ class ActivePadStateMachine(
             symmetricRadianceRatio = symRadRatio,
             postTorchRatio = postRadRatio,
             recoveryRadianceRatio = recRadRatio,
+            off3SettleMad = lastRecoveryStepMad,
             gainRatioOnOff = gainRatio,
             exposureLocked = expLocked,
         )
         val snapshot = ActivePadBurstSnapshot(fOff1, fOff2, fOn1, fOn2, fOff3)
 
+        // Some OEM ISPs (validated on OnePlus CPH2573) shift local tone-mapping once when the
+        // torch first fires and remain in that tone-map state across ON and OFF3. When exposure
+        // stayed locked and OFF3 settled cleanly (stepMad <= threshold) inside a physically
+        // plausible LTM band, ON/OFF3 (`postTorchRatio`) is drift-free and the burst is valid.
+        val ltmShiftedButSettled =
+            recRadRatio != null &&
+                expLocked == true &&
+                lastRecoveryStepMad != null &&
+                lastRecoveryStepMad!! <= config.exposureStableMad &&
+                recRadRatio in config.minLtmShiftRecoveryRatio..config.maxLtmShiftRecoveryRatio
+
         val recoveryFailed = if (recRadRatio != null) {
-            abs(recRadRatio - 1.0) > config.maxRecoveryRadianceDev
+            abs(recRadRatio - 1.0) > config.maxRecoveryRadianceDev && !ltmShiftedButSettled
         } else {
             recErr > config.maxRecoveryError
         }
@@ -574,6 +602,7 @@ class ActivePadStateMachine(
         lockAppliedAtMs = null
         settlePrevFrame = null
         recoveryPrevFrame = null
+        lastRecoveryStepMad = null
         manualExpNs = null
         manualIso = null
     }
@@ -596,8 +625,31 @@ class ActivePadStateMachine(
     }
 }
 
+fun classifyActivePadVerdict(
+    status: ActivePadStatus,
+    metrics: ActivePadMetrics?,
+): ActivePadVerdict {
+    if (status != ActivePadStatus.OBSERVED || metrics == null) {
+        return ActivePadVerdict.INCONCLUSIVE
+    }
+    val post = metrics.postTorchRatio ?: return ActivePadVerdict.INCONCLUSIVE
+    val sym = metrics.symmetricRadianceRatio ?: return ActivePadVerdict.INCONCLUSIVE
+    return when {
+        post >= 1.20 && sym >= 1.12 -> ActivePadVerdict.GENUINE_LIKELY
+        post <= 1.17 && sym <= 1.11 -> ActivePadVerdict.SCREEN_SUSPECT
+        else -> ActivePadVerdict.UNCERTAIN
+    }
+}
+
+fun activePadVerdictLabel(verdict: ActivePadVerdict): String = when (verdict) {
+    ActivePadVerdict.GENUINE_LIKELY -> "Бумага"
+    ActivePadVerdict.SCREEN_SUSPECT -> "Экран"
+    ActivePadVerdict.UNCERTAIN -> "Погранично"
+    ActivePadVerdict.INCONCLUSIVE -> "Неясно"
+}
+
 fun formatActivePadSummary(result: ActivePadResult): String {
-    val m = result.metrics ?: return "PAD: ${result.status.name} · ${result.reason}"
+    val m = result.metrics ?: return "PAD: ${activePadVerdictLabel(result.verdict)} (${result.status.name}) · ${result.reason}"
     val sign = if (m.torchDeltaLuma >= 0.0) "+" else ""
     val symPart = m.symmetricRadianceRatio?.let { String.format(java.util.Locale.US, " · sym=%.2fx", it) } ?: ""
     val postPart = m.postTorchRatio?.let { String.format(java.util.Locale.US, " · on/o3=%.2fx", it) } ?: ""
@@ -605,17 +657,20 @@ fun formatActivePadSummary(result: ActivePadResult): String {
     val recPart = m.recoveryRadianceRatio?.let {
         String.format(java.util.Locale.US, " · rec=%.2fx", it)
     } ?: String.format(java.util.Locale.US, " · rec=%.1f", m.recoveryError)
+    val o3MadPart = m.off3SettleMad?.let { String.format(java.util.Locale.US, " · o3mad=%.1f", it) } ?: ""
     return String.format(
         java.util.Locale.US,
-        "PAD=%s%s%s · ΔL=%s%.1f%s · off=%.1f%s · wins=%d/%d · %dms",
+        "PAD=%s (%s)%s%s · ΔL=%s%.1f%s · off=%.1f%s%s · wins=%d/%d · %dms",
         result.status.name,
-        symPart,
+        activePadVerdictLabel(result.verdict),
         postPart,
+        symPart,
         sign,
         m.torchDeltaLuma,
         gainPart,
         m.offOffMad,
         recPart,
+        o3MadPart,
         m.validWindows,
         m.totalWindows,
         m.durationMs,

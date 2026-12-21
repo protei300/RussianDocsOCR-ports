@@ -345,9 +345,21 @@ fun ScanHomeScreen(
 
         if (showDiagnostics && lastPadResult != null) {
             val padRes = lastPadResult!!
+            val darkTheme = isSystemInDarkTheme()
+            val (padBg, padFg) = when (padRes.verdict) {
+                ActivePadVerdict.GENUINE_LIKELY -> if (darkTheme) {
+                    ScannerColors.VerifiedGreenContainerDark to ScannerColors.VerifiedGreenDark
+                } else {
+                    ScannerColors.VerifiedGreenContainer to ScannerColors.VerifiedGreen
+                }
+                ActivePadVerdict.SCREEN_SUSPECT ->
+                    MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                ActivePadVerdict.UNCERTAIN, ActivePadVerdict.INCONCLUSIVE ->
+                    MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+            }
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
+                color = padBg,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
@@ -358,9 +370,15 @@ fun ScanHomeScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
+                            text = "Активный PAD (диагностика): ${activePadVerdictLabel(padRes.verdict)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = padFg,
+                        )
+                        Text(
                             text = formatActivePadSummary(padRes),
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = padFg.copy(alpha = 0.88f),
                         )
                         val note = lastSavedNote
                         if (note != null) {
@@ -368,7 +386,7 @@ fun ScanHomeScreen(
                                 text = note,
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
+                                color = padFg,
                             )
                         }
                     }

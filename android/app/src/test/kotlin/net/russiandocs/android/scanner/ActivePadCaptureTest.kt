@@ -72,6 +72,7 @@ class ActivePadCaptureTest {
         val res = sm.onFrame(makeFrame(1880L, 111.5))
         assertNotNull(res)
         assertEquals(ActivePadStatus.OBSERVED, res!!.status)
+        assertEquals(ActivePadVerdict.GENUINE_LIKELY, res.verdict)
         assertEquals(ActivePadState.DONE, sm.state)
         assertFalse(hw.torchOn)
         assertFalse(hw.aeLocked)
@@ -102,6 +103,7 @@ class ActivePadCaptureTest {
         assertNull(sm.onFrame(makeFrame(540L, 142.0))) // ON2
         val res = sm.onFrame(makeFrame(880L, 140.5))!!
         assertEquals(ActivePadStatus.OBSERVED, res.status)
+        assertEquals(ActivePadVerdict.SCREEN_SUSPECT, res.verdict)
         assertTrue(res.metrics!!.torchDeltaLuma < 3.0)
     }
 
@@ -281,5 +283,76 @@ class ActivePadCaptureTest {
         assertTrue((m.postTorchRatio ?: 0.0) >= 1.8)
         assertEquals(1.0, m.recoveryRadianceRatio ?: 0.0, 0.05)
         assertNotNull(res.burst)
+        assertEquals(ActivePadVerdict.GENUINE_LIKELY, res.verdict)
+    }
+
+    @Test
+    fun acceptsSettledOemLtmShiftInOff3AndRejectsUnsettledOrCollapsedRecovery() {
+        fun f(ts: Long, luma: Double, fired: Boolean) = LumaGridFrame(
+            timestampMs = ts,
+            rows = 6,
+            cols = 6,
+            windowMean = DoubleArray(36) { luma },
+            windowClipped = BooleanArray(36) { false },
+            exposureTimeNs = 20_000_000L,
+            iso = 200,
+            flashFired = fired,
+        )
+
+        // 1. Positive control (real OnePlus CPH2573 screen LTM shift: OFF=160 -> ON=110 -> OFF3 settled at 96)
+        // recRad = 96/160 = 0.60x (< 0.70x old cutoff), but exposure is locked and OFF3 settled cleanly (mad=0.3),
+        // giving postTorchRatio = 110/96 = 1.146x and sym = 110/128 = 0.859x -> OBSERVED + SCREEN_SUSPECT.
+        val smScreen = ActivePadStateMachine(FakeHardware())
+        smScreen.start(0L)
+        smScreen.onFrame(f(40L, 160.0, fired = false))
+        smScreen.onFrame(f(80L, 160.2, fired = false))
+        smScreen.onFrame(f(220L, 110.0, fired = true))
+        smScreen.onFrame(f(260L, 110.2, fired = true))
+        assertNull(smScreen.onFrame(f(360L, 96.3, fired = false))) // < 120 ms min settle
+        val rScreen = smScreen.onFrame(f(400L, 96.0, fired = false))!!
+        assertEquals(ActivePadStatus.OBSERVED, rScreen.status)
+        assertEquals(ActivePadVerdict.SCREEN_SUSPECT, rScreen.verdict)
+        assertTrue((rScreen.metrics!!.off3SettleMad ?: 99.0) <= 1.0)
+        assertEquals(0.60, rScreen.metrics!!.recoveryRadianceRatio ?: 0.0, 0.02)
+
+        // 2. Positive control (real OnePlus CPH2573 paper LTM shift: OFF=140 -> ON=160 -> OFF3 settled at 88)
+        // recRad = 0.63x, postTorchRatio = 160/88 = 1.82x, sym = 160/114 = 1.40x -> OBSERVED + GENUINE_LIKELY.
+        val smPaper = ActivePadStateMachine(FakeHardware())
+        smPaper.start(0L)
+        smPaper.onFrame(f(40L, 140.0, fired = false))
+        smPaper.onFrame(f(80L, 140.3, fired = false))
+        smPaper.onFrame(f(220L, 160.0, fired = true))
+        smPaper.onFrame(f(260L, 160.2, fired = true))
+        assertNull(smPaper.onFrame(f(360L, 88.2, fired = false)))
+        val rPaper = smPaper.onFrame(f(400L, 88.0, fired = false))!!
+        assertEquals(ActivePadStatus.OBSERVED, rPaper.status)
+        assertEquals(ActivePadVerdict.GENUINE_LIKELY, rPaper.verdict)
+
+        // 3. Negative control A: OFF3 still wildly drifting at recoverySettleMaxMs (stepMad=18.0 > 4.0)
+        // -> must stay INCONCLUSIVE_RECOVERY + INCONCLUSIVE!
+        val smDrift = ActivePadStateMachine(FakeHardware())
+        smDrift.start(0L)
+        smDrift.onFrame(f(40L, 160.0, fired = false))
+        smDrift.onFrame(f(80L, 160.0, fired = false))
+        smDrift.onFrame(f(220L, 110.0, fired = true))
+        smDrift.onFrame(f(260L, 110.0, fired = true))
+        assertNull(smDrift.onFrame(f(400L, 120.0, fired = false)))
+        assertNull(smDrift.onFrame(f(520L, 78.0, fired = false)))
+        val rDrift = smDrift.onFrame(f(690L, 96.0, fired = false))!! // >= 420 ms max, stepMad=18
+        assertEquals(ActivePadStatus.INCONCLUSIVE_RECOVERY, rDrift.status)
+        assertEquals(ActivePadVerdict.INCONCLUSIVE, rDrift.verdict)
+
+        // 4. Negative control B: extreme collapse (recRad=0.25x < 0.45, e.g. lens occluded)
+        // even if settled -> must stay INCONCLUSIVE_RECOVERY + INCONCLUSIVE!
+        val smOccluded = ActivePadStateMachine(FakeHardware())
+        smOccluded.start(0L)
+        smOccluded.onFrame(f(40L, 160.0, fired = false))
+        smOccluded.onFrame(f(80L, 160.0, fired = false))
+        smOccluded.onFrame(f(220L, 110.0, fired = true))
+        smOccluded.onFrame(f(260L, 110.0, fired = true))
+        assertNull(smOccluded.onFrame(f(360L, 40.2, fired = false)))
+        val rOcc = smOccluded.onFrame(f(400L, 40.0, fired = false))!!
+        assertEquals(ActivePadStatus.INCONCLUSIVE_RECOVERY, rOcc.status)
+        assertEquals(ActivePadVerdict.INCONCLUSIVE, rOcc.verdict)
     }
 }
