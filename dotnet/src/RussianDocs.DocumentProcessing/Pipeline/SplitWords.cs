@@ -244,7 +244,7 @@ public static class SplitWords
     {
         var flags = new SplitFlags();
 
-        HashSet<int> drop = DuplicateFieldIndices(fields);
+        HashSet<int> drop = DuplicateFieldIndices(fields, docType);
         drop.UnionWith(PairedDuplicateIndices(fields));
 
         // Stable by vertical centre. OrderBy is stable; List.Sort is not.
@@ -517,7 +517,9 @@ public static class SplitWords
     ///
     /// <para>
     /// The internal passport prints its series and number — and the FMS code — twice, so the detector
-    /// legitimately returns duplicates and OCR'ing both would read the same value twice.
+    /// legitimately returns duplicates and OCR'ing both would read the same value twice. Similarly,
+    /// the 2026 EGRN INN extract (KND 1122003, <c>INN_EGRN*</c>) prints FIO, birth date and INN both
+    /// in the header and in the summary table.
     /// </para>
     ///
     /// <para>
@@ -526,9 +528,12 @@ public static class SplitWords
     /// pick a different crop on any tie.
     /// </para>
     /// </summary>
-    private static HashSet<int> DuplicateFieldIndices(List<Field> fields)
+    private static HashSet<int> DuplicateFieldIndices(List<Field> fields, string? docType)
     {
-        string[] uniqueFields = ["Licence_number", "Issue_organisation_code"];
+        string[] uniqueFields = (docType ?? "").StartsWith("INN_EGRN", StringComparison.OrdinalIgnoreCase)
+            ? ["Licence_number", "Issue_organisation_code",
+               "Last_name_ru", "First_name_ru", "Middle_name_ru", "Birth_date"]
+            : ["Licence_number", "Issue_organisation_code"];
         var drop = new HashSet<int>();
 
         foreach (string label in uniqueFields)

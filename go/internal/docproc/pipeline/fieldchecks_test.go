@@ -149,6 +149,7 @@ func TestFamilyDoesNotConfuseTheRegistrationPageOrTheLicenceBack(t *testing.T) {
 	for docType, want := range map[string]string{
 		"INTPASSPORT_2011": "INTPASSPORT", "INTPASSPORTADDR_ALL": "", "DL_2020": "DL",
 		"DLBACK_ALL": "", "EXTPASSPORTBIO_2007": "EXTPASSPORT", "SNILS_1996": "SNILS",
+		"INN_1999": "INN", "INN_2011": "INN", "INN_2017": "INN", "INN_EGRN_2026": "INN",
 	} {
 		if got := FieldFamily(docType); got != want {
 			t.Errorf("FieldFamily(%q) = %q, want %q", docType, got, want)
@@ -622,7 +623,123 @@ func TestPythonWhitespaceRules(t *testing.T) {
 	if got := pySplitLines("a\r\nb\vc\x1cd\n\ne"); !reflect.DeepEqual(got, []string{"a", "b", "c", "d", "", "e"}) {
 		t.Errorf("splitlines: %q", got)
 	}
-	if got := strings.Join(pyFields(" 45 07\t318294\x1f"), " "); got != "45 07 318294" {
+	if got := strings.Join(pyFields(" 45\u00a007\t318294\x1f"), " "); got != "45 07 318294" {
 		t.Errorf("fields: %q", got)
+	}
+}
+
+// --- INN -------------------------------------------------------------------------------
+
+func TestInnValidationCoversAllFourGenerationsAndChecks(t *testing.T) {
+	today := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	check := func(ocr ocrMap, docType string) map[string]FieldVerdict {
+		return FieldChecks(ocr, docType, today)
+	}
+
+	// Valid 12-digit synthetic test INN (region 00, valid FNS check digits 87):
+	// 0012345678 -> d11 = 228 % 11 % 10 = 8; 00123456788 -> d12 = 271 % 11 % 10 = 7.
+	base := ocrMap{
+		"Licence_number":          "001234567887",
+		"Last_name_ru":            "ТЕСТОВ",
+		"First_name_ru":           "ИВАН",
+		"Birth_date":              "15.04.1990",
+		"Issue_date":              "07.05.2022",
+		"Issue_organisation_code": "0012",
+	}
+
+	for _, docType := range []string{"INN_1999", "INN_2011", "INN_2017", "INN_EGRN_2026"} {
+		res := check(base, docType)
+		lic := res["Licence_number"]
+		if lic.Status != FieldVerified {
+			t.Errorf("%s: Licence_number status = %q, want %q", docType, lic.Status, FieldVerified)
+		}
+		c1 := findCheck(t, lic, "INN-1")
+		if c1.Kind != CheckRefuting || c1.Result != checkOK || c1.Reference != nil {
+			t.Errorf("%s: INN-1 = %+v", docType, c1)
+		}
+		c2 := findCheck(t, lic, "INN-2")
+		if c2.Kind != CheckConfirming || c2.Result != checkOK || c2.Reference == nil || *c2.Reference != "87" {
+			t.Errorf("%s: INN-2 = %+v", docType, c2)
+		}
+		if len(lic.Notes) != 0 {
+			t.Errorf("%s: unexpected notes %+v", docType, lic.Notes)
+		}
+		if res["Birth_date"].Status != FieldUnchecked || res["Issue_date"].Status != FieldUnchecked {
+			t.Errorf("%s: dates should be unchecked, got birth=%q issue=%q", docType, res["Birth_date"].Status, res["Issue_date"].Status)
+		}
+	}
+
+	// Single-digit corruption in check digit (87 -> 88) must be caught by INN-2 with reference "87".
+	resBad := check(with(base, "Licence_number", "001234567888"), "INN_2011")
+	if resBad["Licence_number"].Status != FieldMismatch {
+		t.Errorf("corrupted check digit: status = %q, want mismatch", resBad["Licence_number"].Status)
+	}
+	if c1 := findCheck(t, resBad["Licence_number"], "INN-1"); c1.Result != checkOK {
+		t.Errorf("corrupted check digit: INN-1 = %+v, want ok", c1)
+	}
+	if c2 := findCheck(t, resBad["Licence_number"], "INN-2"); c2.Result != FieldMismatch || c2.Reference == nil || *c2.Reference != "87" {
+		t.Errorf("corrupted check digit: INN-2 = %+v, want mismatch ref=87", c2)
+	}
+
+	// Single-digit corruption in body (6 -> 7) must also fail INN-2.
+	if st := check(with(base, "Licence_number", "001234577887"), "INN_2017")["Licence_number"].Status; st != FieldMismatch {
+		t.Errorf("corrupted body digit: status = %q, want mismatch", st)
+	}
+
+	// Spaced 12-cell OCR output with valid check digits verifies cleanly.
+	if st := check(with(base, "Licence_number", "0 0 1 2 3 4 5 6 7 8 8 7"), "INN_1999")["Licence_number"].Status; st != FieldVerified {
+		t.Errorf("spaced INN: status = %q, want verified", st)
+	}
+
+	// Non-digit OCR noise (Cyrillic О) fails INN-1 format.
+	resNoisy := check(with(base, "Licence_number", "00123456788О"), "INN_EGRN_2026")
+	if resNoisy["Licence_number"].Status != FieldMismatch {
+		t.Errorf("noisy INN: status = %q, want mismatch", resNoisy["Licence_number"].Status)
+	}
+	if c1 := findCheck(t, resNoisy["Licence_number"], "INN-1"); c1.Result != FieldMismatch {
+		t.Errorf("noisy INN: INN-1 = %+v, want mismatch", c1)
+	}
+
+	// Punctuation inside valid digits (hyphen) must still fail INN-1 format.
+	if st := check(with(base, "Licence_number", "0012-3456-7887"), "INN_2017")["Licence_number"].Status; st != FieldMismatch {
+		t.Errorf("hyphenated INN: status = %q, want mismatch", st)
+	}
+
+	// Different 4-digit tax office region attaches soft note INN-3 to both fields without downgrading VERIFIED.
+	resMoved := check(with(base, "Issue_organisation_code", "7701"), "INN_2017")
+	if resMoved["Licence_number"].Status != FieldVerified {
+		t.Errorf("moved region: Licence_number status = %q, want verified", resMoved["Licence_number"].Status)
+	}
+	if resMoved["Issue_organisation_code"].Status != FieldUnchecked {
+		t.Errorf("moved region: Issue_organisation_code status = %q, want unchecked", resMoved["Issue_organisation_code"].Status)
+	}
+	wantNote := FieldNote{ID: "INN-3", Text: "INN region 00 differs from tax office code 7701"}
+	for _, field := range []string{"Licence_number", "Issue_organisation_code"} {
+		notes := resMoved[field].Notes
+		if len(notes) != 1 || notes[0] != wantNote {
+			t.Errorf("moved region %s notes = %+v, want [%+v]", field, notes, wantNote)
+		}
+	}
+
+	// Non-4-digit code must not emit INN-3.
+	if notes := check(with(base, "Issue_organisation_code", "770"), "INN_2017")["Licence_number"].Notes; len(notes) != 0 {
+		t.Errorf("3-digit code should not emit INN-3, got %+v", notes)
+	}
+
+	// Impossible chronology (issue before birth) flagged by GEN-2 on both dates.
+	resDates := check(with(base, "Birth_date", "15.04.2024", "Issue_date", "07.05.2022"), "INN_2017")
+	if resDates["Birth_date"].Status != FieldMismatch || resDates["Issue_date"].Status != FieldMismatch {
+		t.Errorf("issue before birth: birth=%q issue=%q, want both mismatch",
+			resDates["Birth_date"].Status, resDates["Issue_date"].Status)
+	}
+	if !hasCheck(resDates["Birth_date"], "GEN-2", FieldMismatch) || !hasCheck(resDates["Issue_date"], "GEN-2", FieldMismatch) {
+		t.Errorf("issue before birth must record GEN-2 mismatch: birth=%+v issue=%+v",
+			resDates["Birth_date"].Checks, resDates["Issue_date"].Checks)
+	}
+
+	// Worded Cyrillic date on INN form converts cleanly under GEN-1.
+	resWorded := check(with(base, "Issue_date", "7 МАЯ 2022 Г."), "INN_2017")
+	if resWorded["Issue_date"].Status != FieldUnchecked || !hasCheck(resWorded["Issue_date"], "GEN-1", checkOK) {
+		t.Errorf("worded INN date: %+v", resWorded["Issue_date"])
 	}
 }

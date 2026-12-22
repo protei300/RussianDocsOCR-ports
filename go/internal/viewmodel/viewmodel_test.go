@@ -149,12 +149,49 @@ func TestDocTypeSplitting(t *testing.T) {
 	if era := DocTypeEra("INTPASSPORTADDR_ALL"); era == nil || *era != "ALL" {
 		t.Errorf("era = %v, want ALL (the UI renders it as a chip like any other)", era)
 	}
+	if got := BaseDocType("INN_EGRN_2026"); got != "INN_EGRN" {
+		t.Errorf("INN_EGRN_2026 base = %q, want INN_EGRN", got)
+	}
+	if era := DocTypeEra("INN_EGRN_2026"); era == nil || *era != "2026" {
+		t.Errorf("INN_EGRN_2026 era = %v, want 2026", era)
+	}
 	// No underscore: survivable, unlike the pipeline's own split.
 	if got := BaseDocType("NONE"); got != "NONE" {
 		t.Errorf("base = %q", got)
 	}
 	if era := DocTypeEra("NONE"); era != nil {
 		t.Errorf("era = %v, want null", *era)
+	}
+}
+
+func TestInnFieldsAreInReadingOrder(t *testing.T) {
+	ocr := map[string]string{
+		"Issue_organisation_code": "0012",
+		"Licence_number":          "001234567887",
+		"Birth_date":              "15.04.1990",
+		"Last_name_ru":            "ТЕСТОВ",
+		"Issue_organization_ru":   "ИФНС",
+		"First_name_ru":           "ИВАН",
+		"Issue_date":              "07.05.2022",
+	}
+	want := []string{
+		"Last_name_ru", "First_name_ru", "Birth_date",
+		"Licence_number", "Issue_date", "Issue_organization_ru", "Issue_organisation_code",
+	}
+	for _, docType := range []string{"INN_1999", "INN_2011", "INN_2017", "INN_EGRN_2026"} {
+		fields := buildFields(docType, ocr, nil, nil)
+		got := make([]string, len(fields))
+		for i, f := range fields {
+			got[i] = f.Name
+		}
+		if len(got) != len(want) {
+			t.Fatalf("%s: got %v, want %v", docType, got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("%s: order %v, want %v", docType, got, want)
+			}
+		}
 	}
 }
 

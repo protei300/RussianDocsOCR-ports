@@ -118,6 +118,7 @@ var numberForms = map[string][]numberForm{
 	},
 	"EXTPASSPORT": {{"Licence_number", "EXT-1", regexp.MustCompile(`^[0-9]{2} [0-9]{7}$`)}},
 	"SNILS":       {{"Licence_number", "SNILS-1", regexp.MustCompile(`^[0-9]{3}-[0-9]{3}-[0-9]{3} [0-9]{2}$`)}},
+	"INN":         {{"Licence_number", "INN-1", regexp.MustCompile(`^[0-9](?: ?[0-9]){11}$`)}},
 	"MIGRATIONCARD": {
 		{"Card_series", "MIG-1", regexp.MustCompile(`^[0-9](?: ?[0-9]){3}$`)},
 		{"Card_number", "MIG-2", regexp.MustCompile(`^[0-9](?: ?[0-9]){6}$`)},
@@ -147,7 +148,7 @@ func FieldFamily(docType string) string {
 	if strings.Contains(label, "INTPASSPORTADDR") || strings.Contains(label, "DLBACK") {
 		return ""
 	}
-	for _, name := range []string{"INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD"} {
+	for _, name := range []string{"INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN"} {
 		if strings.HasPrefix(label, name) {
 			return name
 		}
@@ -579,13 +580,55 @@ func snilsControl(body string) int {
 	return total
 }
 
-// checkForms is PASS-1, PASS-4, EXT-1, SNILS-1: the printed form of numbers (refuting).
+// checkForms is PASS-1, PASS-4, EXT-1, SNILS-1, INN-1, MIG-1, MIG-2: the printed form of numbers (refuting).
 func checkForms(v *verdicts, fam string) {
 	for _, form := range numberForms[fam] {
 		if text := v.value(form.field); text != "" {
 			v.addOne(form.field, form.id, CheckRefuting,
 				form.pattern.MatchString(strings.Join(pyFields(text), " ")))
 		}
+	}
+}
+
+// inn12Control computes individual 12-digit Russian INN check digits (11th and 12th) per FNS order.
+func inn12Control(digits10 string) (int, int) {
+	w11 := [10]int{7, 2, 4, 10, 3, 5, 9, 4, 6, 8}
+	w12 := [11]int{3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8}
+	s11 := 0
+	for i := 0; i < 10; i++ {
+		s11 += int(digits10[i]-'0') * w11[i]
+	}
+	d11 := (s11 % 11) % 10
+	s12 := 0
+	for i := 0; i < 10; i++ {
+		s12 += int(digits10[i]-'0') * w12[i]
+	}
+	s12 += d11 * w12[10]
+	d12 := (s12 % 11) % 10
+	return d11, d12
+}
+
+// checkInn is INN-2 (12-digit FNS check digits, confirming) and INN-3 (region soft note).
+func checkInn(v *verdicts) {
+	text := v.value("Licence_number")
+	if text == "" {
+		return
+	}
+	digits := digitsOf(text)
+	if len(digits) != 12 {
+		return
+	}
+	d11, d12 := inn12Control(digits[:10])
+	expected := fmt.Sprintf("%d%d", d11, d12)
+	v.addRef("Licence_number", "INN-2", CheckConfirming, digits[10:] == expected, expected)
+
+	code := digitsOf(v.value("Issue_organisation_code"))
+	if len(code) == 4 && code[:2] != digits[:2] {
+		v.note(
+			[]string{"Licence_number", "Issue_organisation_code"},
+			"INN-3",
+			fmt.Sprintf("INN region %s differs from tax office code %s", digits[:2], code),
+		)
 	}
 }
 
@@ -652,6 +695,9 @@ func FieldChecks(ocr map[string]string, docType string, today time.Time) map[str
 	}
 	if fam == "SNILS" {
 		checkSnils(v)
+	}
+	if fam == "INN" {
+		checkInn(v)
 	}
 	if fam == "INTPASSPORT" {
 		noteSeriesYear(v)

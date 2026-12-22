@@ -122,6 +122,7 @@ public static class FieldChecks
         ],
         ["EXTPASSPORT"] = [("Licence_number", "EXT-1", Form(@"[0-9]{2} [0-9]{7}"))],
         ["SNILS"] = [("Licence_number", "SNILS-1", Form(@"[0-9]{3}-[0-9]{3}-[0-9]{3} [0-9]{2}"))],
+        ["INN"] = [("Licence_number", "INN-1", Form(@"[0-9](?: ?[0-9]){11}"))],
         ["MIGRATIONCARD"] =
         [
             ("Card_series", "MIG-1", Form(@"[0-9](?: ?[0-9]){3}")),
@@ -164,7 +165,7 @@ public static class FieldChecks
         {
             return null;
         }
-        foreach (string name in new[] { "INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD" })
+        foreach (string name in new[] { "INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN" })
         {
             if (label.StartsWith(name, StringComparison.Ordinal))
             {
@@ -199,6 +200,10 @@ public static class FieldChecks
         if (fam == "SNILS")
         {
             CheckSnils(v);
+        }
+        if (fam == "INN")
+        {
+            CheckInn(v);
         }
         if (fam == "INTPASSPORT")
         {
@@ -669,7 +674,7 @@ public static class FieldChecks
         return total is 100 or 101 ? 0 : total;
     }
 
-    /// <summary>PASS-1, PASS-4, EXT-1, SNILS-1: the printed form of numbers (refuting).</summary>
+    /// <summary>PASS-1, PASS-4, EXT-1, SNILS-1, INN-1, MIG-1, MIG-2: the printed form of numbers (refuting).</summary>
     private static void CheckForms(Verdicts v, string fam)
     {
         if (!NumberForms.TryGetValue(fam, out var forms))
@@ -683,6 +688,54 @@ public static class FieldChecks
             {
                 v.Add(name, checkId, Refuting, pattern.IsMatch(CollapseSpaces(text)));
             }
+        }
+    }
+
+    /// <summary>Individual 12-digit Russian INN check digits (11th and 12th) per FNS order.</summary>
+    private static (int D11, int D12) Inn12Control(string digits10)
+    {
+        ReadOnlySpan<int> w11 = [7, 2, 4, 10, 3, 5, 9, 4, 6, 8];
+        ReadOnlySpan<int> w12 = [3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8];
+        int sum11 = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            sum11 += (digits10[i] - '0') * w11[i];
+        }
+        int d11 = (sum11 % 11) % 10;
+        int sum12 = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            sum12 += (digits10[i] - '0') * w12[i];
+        }
+        sum12 += d11 * w12[10];
+        int d12 = (sum12 % 11) % 10;
+        return (d11, d12);
+    }
+
+    /// <summary>INN-2 (12-digit FNS check digits, confirming) and INN-3 (region soft note).</summary>
+    private static void CheckInn(Verdicts v)
+    {
+        string? text = v.Value("Licence_number");
+        if (text is null)
+        {
+            return;
+        }
+        string digits = Digits(text);
+        if (digits.Length != 12)
+        {
+            return;
+        }
+        (int d11, int d12) = Inn12Control(digits[..10]);
+        string expected = $"{d11}{d12}";
+        v.Add("Licence_number", "INN-2", Confirming, digits[10..] == expected, expected);
+
+        string code = Digits(v.Value("Issue_organisation_code"));
+        if (code.Length == 4 && code[..2] != digits[..2])
+        {
+            v.Note(
+                ["Licence_number", "Issue_organisation_code"],
+                "INN-3",
+                $"INN region {digits[..2]} differs from tax office code {code}");
         }
     }
 

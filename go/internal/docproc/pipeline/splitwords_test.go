@@ -28,7 +28,7 @@ func TestDuplicateFieldIndicesKeepsHighestConfidence(t *testing.T) {
 		spec{"Last_name_ru", 0.9},
 		spec{"Licence_number", 0.71},
 		spec{"Licence_number", 0.88},
-	))
+	), "")
 	if len(drop) != 1 || !drop[1] {
 		t.Fatalf("expected to drop only index 1, got %v", drop)
 	}
@@ -40,7 +40,7 @@ func TestDuplicateFieldIndicesTieKeepsEarlier(t *testing.T) {
 	drop := duplicateFieldIndices(fieldsOf(
 		spec{"Licence_number", 0.8},
 		spec{"Licence_number", 0.8},
-	))
+	), "")
 	if len(drop) != 1 || !drop[1] {
 		t.Fatalf("a tie must keep the EARLIER detection; dropped %v", drop)
 	}
@@ -52,7 +52,7 @@ func TestDuplicateFieldIndicesIgnoresOtherLabels(t *testing.T) {
 	drop := duplicateFieldIndices(fieldsOf(
 		spec{"Birth_place_ru", 0.9},
 		spec{"Birth_place_ru", 0.5},
-	))
+	), "")
 	if len(drop) != 0 {
 		t.Fatalf("non-unique labels must not be deduplicated, dropped %v", drop)
 	}
@@ -66,7 +66,7 @@ func TestDuplicateFieldIndicesPerLabel(t *testing.T) {
 		spec{"Licence_number", 0.6},
 		spec{"Issue_organisation_code", 0.9},
 		spec{"Licence_number", 0.5},
-	))
+	), "")
 	if len(drop) != 2 || !drop[0] || !drop[3] {
 		t.Fatalf("expected to drop indices 0 and 3, got %v", drop)
 	}
@@ -336,5 +336,164 @@ func TestIntPassportNumericFieldsRoutedToCyrillic(t *testing.T) {
 		if contains(o.EnFields, f) {
 			t.Errorf("INTPASSPORT EnFields must not contain %q", f)
 		}
+	}
+}
+
+// INN family options cover all 4 form generations (INN_1999, INN_2011, INN_2017, INN_EGRN_2026)
+// and route every field through the Cyrillic engine while keeping Licence_number and
+// Issue_organisation_code unsplit.
+func TestInnOptionsAllFourGenerations(t *testing.T) {
+	wantSplit := []string{
+		"Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+		"Birth_date", "Birth_place_ru", "Issue_date", "Issue_organization_ru",
+	}
+	wantRu := []string{
+		"Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+		"Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
+		"Issue_organization_ru", "Issue_organisation_code",
+	}
+
+	for _, docType := range []string{"INN_1999", "INN_2011", "INN_2017", "INN_EGRN_2026", "inn_egrn_2026"} {
+		bare, _ := SplitDocType(docType)
+		for _, probe := range []string{docType, bare} {
+			o := MakeOcrOptions(probe)
+			if o.HasAddress || o.NeedsLicenceRotation {
+				t.Errorf("%s: unexpected flags HasAddress=%v NeedsLicenceRotation=%v", probe, o.HasAddress, o.NeedsLicenceRotation)
+			}
+			if len(o.EnFields) != 0 {
+				t.Errorf("%s: EnFields = %v, want empty", probe, o.EnFields)
+			}
+			if len(o.NeededSplit) != len(wantSplit) {
+				t.Errorf("%s: NeededSplit len = %d, want %d (%v)", probe, len(o.NeededSplit), len(wantSplit), o.NeededSplit)
+			}
+			for _, f := range wantSplit {
+				if !o.NeedsSplit(f) {
+					t.Errorf("%s: NeededSplit missing %q", probe, f)
+				}
+			}
+			for _, f := range []string{"Licence_number", "Issue_organisation_code"} {
+				if o.NeedsSplit(f) {
+					t.Errorf("%s: %q must NOT be in NeededSplit", probe, f)
+				}
+			}
+			if len(o.RuFields) != len(wantRu) {
+				t.Errorf("%s: RuFields len = %d, want %d (%v)", probe, len(o.RuFields), len(wantRu), o.RuFields)
+			}
+			for _, f := range wantRu {
+				if !contains(o.RuFields, f) {
+					t.Errorf("%s: RuFields missing %q", probe, f)
+				}
+			}
+		}
+	}
+
+	// Negative control: "inn" in the middle must NOT match HasPrefix("inn").
+	if o := MakeOcrOptions("CUSTOM_INN_2026"); len(o.RuFields) != 0 || len(o.NeededSplit) != 0 {
+		t.Errorf("non-prefix type must yield empty options, got %+v", o)
+	}
+}
+
+type singleBoxWordSplitter struct {
+	calls int
+}
+
+func (s *singleBoxWordSplitter) PredictTransform(patch imaging.Image) ([]postprocess.Box, []imaging.Image, error) {
+	s.calls++
+	box := postprocess.Box{X1: 0, Y1: 0, X2: float64(patch.Width()), Y2: float64(patch.Height()), Conf: 0.99}
+	return []postprocess.Box{box}, []imaging.Image{patch.Clone()}, nil
+}
+
+// INN_EGRN* (KND 1122003) prints FIO, birth date and INN in both the header and the summary
+// table; SplitWords deduplicates Last_name_ru, First_name_ru, Middle_name_ru, Birth_date,
+// Licence_number and Issue_organisation_code keeping the highest-confidence box.
+func TestInnEgrnDeduplicatesHeaderAndTableBoxes(t *testing.T) {
+	for _, dt := range []string{"INN_EGRN", "INN_EGRN_2026", "inn_egrn_2026"} {
+		drop := duplicateFieldIndices(fieldsOf(
+			spec{"Last_name_ru", 0.72},
+			spec{"Last_name_ru", 0.95},
+			spec{"First_name_ru", 0.90},
+			spec{"First_name_ru", 0.80},
+			spec{"Middle_name_ru", 0.65},
+			spec{"Middle_name_ru", 0.85},
+			spec{"Birth_date", 0.77},
+			spec{"Birth_date", 0.77}, // tie keeps earlier (index 6)
+			spec{"Licence_number", 0.91},
+			spec{"Licence_number", 0.80},
+			spec{"Issue_organisation_code", 0.60},
+			spec{"Issue_organisation_code", 0.89},
+			spec{"Birth_place_ru", 0.90}, // multi-line field: never deduplicated
+			spec{"Birth_place_ru", 0.80},
+			spec{"Issue_organization_ru", 0.88}, // multi-line field: never deduplicated
+			spec{"Issue_organization_ru", 0.75},
+		), dt)
+		wantDrop := map[int]bool{0: true, 3: true, 4: true, 7: true, 9: true, 10: true}
+		if len(drop) != len(wantDrop) {
+			t.Fatalf("%s: dropped %v, want %v", dt, drop, wantDrop)
+		}
+		for idx := range wantDrop {
+			if !drop[idx] {
+				t.Errorf("%s: expected index %d dropped, got %v", dt, idx, drop)
+			}
+		}
+	}
+
+	// Negative control: older INN blanks do NOT deduplicate FIO / Birth_date.
+	if drop := duplicateFieldIndices(fieldsOf(
+		spec{"Last_name_ru", 0.72},
+		spec{"Last_name_ru", 0.95},
+		spec{"Birth_date", 0.70},
+		spec{"Birth_date", 0.90},
+	), "INN_2017"); len(drop) != 0 {
+		t.Fatalf("INN_2017 must not deduplicate FIO/Birth_date, dropped %v", drop)
+	}
+
+	// End-to-end SplitWords verification mirroring test_inn_support.py:
+	// distinct pixel intensities prove the exact surviving patches.
+	solidPatch := func(w, h int, val byte) imaging.Image {
+		buf := make([]byte, w*h)
+		for i := range buf {
+			buf[i] = val
+		}
+		img, err := imaging.NewGrayFromBytes(buf, w, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+
+	fields := []modules.Field{
+		{Box: postprocess.Box{X1: 100, Y1: 150, X2: 220, Y2: 180, Conf: 0.72, Label: "Last_name_ru"}, Patch: solidPatch(120, 30, 10)},
+		{Box: postprocess.Box{X1: 300, Y1: 420, X2: 420, Y2: 450, Conf: 0.95, Label: "Last_name_ru"}, Patch: solidPatch(120, 30, 20)},
+		{Box: postprocess.Box{X1: 100, Y1: 210, X2: 260, Y2: 240, Conf: 0.91, Label: "Licence_number"}, Patch: solidPatch(160, 30, 30)},
+		{Box: postprocess.Box{X1: 300, Y1: 460, X2: 460, Y2: 490, Conf: 0.80, Label: "Licence_number"}, Patch: solidPatch(160, 30, 40)},
+	}
+	defer modules.FieldsClose(fields)
+
+	stub := &singleBoxWordSplitter{}
+	got, _, _, err := SplitWords(fields, MakeOcrOptions("INN_EGRN"), stub, "INN_EGRN", false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer FieldWordsClose(got)
+
+	// Licence_number is not split; only the single surviving Last_name_ru reaches WordsDetector.
+	if stub.calls != 1 {
+		t.Errorf("WordsDetector calls = %d, want 1", stub.calls)
+	}
+	byLabel := map[string]FieldWords{}
+	for _, fw := range got {
+		byLabel[fw.Label] = fw
+	}
+	if len(byLabel["Last_name_ru"].Patches) != 1 {
+		t.Fatalf("Last_name_ru patches = %d, want 1", len(byLabel["Last_name_ru"].Patches))
+	}
+	if b, err := byLabel["Last_name_ru"].Patches[0].Bytes(); err != nil || len(b) == 0 || b[0] != 20 {
+		t.Errorf("Last_name_ru surviving pixel = %v (err=%v), want 20 (higher-conf table box)", b[:min(1, len(b))], err)
+	}
+	if len(byLabel["Licence_number"].Patches) != 1 {
+		t.Fatalf("Licence_number patches = %d, want 1", len(byLabel["Licence_number"].Patches))
+	}
+	if b, err := byLabel["Licence_number"].Patches[0].Bytes(); err != nil || len(b) == 0 || b[0] != 30 {
+		t.Errorf("Licence_number surviving pixel = %v (err=%v), want 30 (higher-conf header box)", b[:min(1, len(b))], err)
 	}
 }

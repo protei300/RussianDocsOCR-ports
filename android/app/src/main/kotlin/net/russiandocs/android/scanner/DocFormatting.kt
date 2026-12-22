@@ -70,6 +70,11 @@ object DocFormatting {
         "STSBACK_1996" to "СТС · обратная сторона (1996)",
         "SNILS_2019" to "СНИЛС (2019)",
         "SNILS_1996" to "СНИЛС (1996)",
+        "INN_1999" to "Свидетельство ИНН (1999)",
+        "INN_2011" to "Свидетельство ИНН (2011)",
+        "INN_2017" to "Свидетельство ИНН (2017)",
+        "INN_EGRN_2026" to "Выписка ЕГРН (ИНН 2026)",
+        "INN" to "Свидетельство ИНН",
         "BIRTHCERT_2018" to "Свидетельство о рождении (2018)",
         "BIRTHCERT_1998" to "Свидетельство о рождении (1998)",
         "MIGRATIONCARD_ALL" to "Миграционная карта",
@@ -171,7 +176,10 @@ object DocFormatting {
 
     private val prettyJson = Json { prettyPrint = true }
 
-    fun docTitle(docType: String): String = DOC_TITLES[docType] ?: docType
+    fun docTitle(docType: String): String = DOC_TITLES[docType] ?: when {
+        docType.startsWith("INN", ignoreCase = true) -> "Свидетельство ИНН"
+        else -> docType
+    }
 
     private fun extractDocYear(docType: String): String? {
         val suffix = docType.substringAfterLast('_', missingDelimiterValue = "")
@@ -226,6 +234,7 @@ object DocFormatting {
         if (key == "Licence_number") {
             return when {
                 docType.startsWith("SNILS") -> "Номер СНИЛС"
+                docType.startsWith("INN", ignoreCase = true) -> "ИНН"
                 docType.startsWith("EXTPASSPORT") -> "Номер загранпаспорта"
                 docType.startsWith("DL") -> "Номер ВУ"
                 docType.startsWith("STS") -> "Серия и номер СТС"
@@ -336,6 +345,8 @@ object DocFormatting {
                         if (fieldKey == "MRZ") "Проверьте чтение строки MRZ"
                         else failed.reference?.let { "Не совпало с MRZ ($it)" } ?: "Не совпало с MRZ"
                     failed.id.startsWith("SNILS") -> "Ошибка контрольного числа"
+                    failed.id == "INN-2" -> "Ошибка контрольных цифр ИНН"
+                    failed.id == "INN-1" -> "ИНН должен содержать 12 цифр"
                     failed.id.startsWith("DATE") -> "Проверьте формат или порядок дат"
                     else -> "Проверьте формат (${failed.id})"
                 }
@@ -418,6 +429,7 @@ object DocFormatting {
         if (num.isNotEmpty()) {
             val label = when {
                 docType.startsWith("SNILS") -> "Номер СНИЛС"
+                docType.startsWith("INN", ignoreCase = true) -> "ИНН"
                 docType.startsWith("DL") -> "Номер ВУ"
                 else -> "Серия и номер"
             }

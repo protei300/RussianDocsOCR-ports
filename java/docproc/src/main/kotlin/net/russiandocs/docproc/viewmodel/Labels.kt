@@ -93,6 +93,13 @@ public object Labels {
         "Licence_number", "Issue_date",
     )
 
+    private val INN_ORDER = listOf(
+        "Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+        "Birth_date", "Birth_place_ru",
+        "Licence_number", "Issue_date",
+        "Issue_organization_ru", "Issue_organisation_code",
+    )
+
     private val ADDR_ORDER = listOf("Address", "Address_has_handwritten")
 
     private val FIELD_ORDER = mapOf(
@@ -102,6 +109,8 @@ public object Labels {
         "EXTPASSPORTBIO" to EXT_PASSPORT_ORDER,
         "DL" to DL_ORDER,
         "SNILS" to SNILS_ORDER,
+        "INN" to INN_ORDER,
+        "INN_EGRN" to INN_ORDER,
     )
 
     /** The type without its era suffix. Returns the input unchanged when there is none. */

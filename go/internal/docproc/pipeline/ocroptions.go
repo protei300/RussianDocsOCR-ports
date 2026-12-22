@@ -168,6 +168,22 @@ func MakeOcrOptions(docType string) OcrOptions {
 			RuFields: []string{"Last_name_ru", "First_name_ru", "Birth_place_ru",
 				"Middle_name_ru", "Sex_ru"},
 		}
+	case strings.HasPrefix(t, "inn"):
+		// Russian individual tax ID certificates and EGRN extracts
+		// (INN_1999, INN_2011, INN_2017, INN_EGRN_2026; pipeline/options.py::OCROptionsINN).
+		// All 4 generations reuse the existing TextFields vocabulary: the 12-digit INN maps
+		// onto Licence_number, dates can be DD.MM.YYYY or worded Cyrillic («7 мая 2022 г.»),
+		// so everything routes through the Cyrillic engine. Licence_number and
+		// Issue_organisation_code are read whole without word splitting so boxed 12-digit /
+		// 4-digit cells are not fragmented.
+		return OcrOptions{
+			NeededSplit: []string{"Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+				"Birth_date", "Birth_place_ru", "Issue_date", "Issue_organization_ru"},
+			EnFields: []string{},
+			RuFields: []string{"Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+				"Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
+				"Issue_organization_ru", "Issue_organisation_code"},
+		}
 	case strings.Contains(t, "birthcert"):
 		// Birth certificates (pipeline/options.py::OCROptionsBIRTHCERT). ONE branch for
 		// both blank generations - BIRTHCERT_1998 and BIRTHCERT_2018 (order 167/2018:

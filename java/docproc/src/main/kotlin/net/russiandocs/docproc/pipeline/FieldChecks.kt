@@ -96,6 +96,7 @@ public object FieldChecks {
         ),
         "EXTPASSPORT" to listOf(NumberForm("Licence_number", "EXT-1", Regex("""[0-9]{2} [0-9]{7}"""))),
         "SNILS" to listOf(NumberForm("Licence_number", "SNILS-1", Regex("""[0-9]{3}-[0-9]{3}-[0-9]{3} [0-9]{2}"""))),
+        "INN" to listOf(NumberForm("Licence_number", "INN-1", Regex("""[0-9](?: ?[0-9]){11}"""))),
         "MIGRATIONCARD" to listOf(
             NumberForm("Card_series", "MIG-1", Regex("""[0-9](?: ?[0-9]){3}""")),
             NumberForm("Card_number", "MIG-2", Regex("""[0-9](?: ?[0-9]){6}""")),
@@ -119,7 +120,7 @@ public object FieldChecks {
         if ("INTPASSPORTADDR" in label || "DLBACK" in label) {
             return null
         }
-        for (name in listOf("INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD")) {
+        for (name in listOf("INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN")) {
             if (label.startsWith(name)) {
                 return name
             }
@@ -446,6 +447,45 @@ public object FieldChecks {
         }
     }
 
+    /** Individual 12-digit Russian INN check digits (11th and 12th) per FNS order. */
+    private fun inn12Control(digits10: String): Pair<Int, Int> {
+        val w11 = intArrayOf(7, 2, 4, 10, 3, 5, 9, 4, 6, 8)
+        val w12 = intArrayOf(3, 7, 2, 4, 10, 3, 5, 9, 4, 6, 8)
+        var sum11 = 0
+        for (i in 0 until 10) {
+            sum11 += (digits10[i] - '0') * w11[i]
+        }
+        val d11 = (sum11 % 11) % 10
+        var sum12 = 0
+        for (i in 0 until 10) {
+            sum12 += (digits10[i] - '0') * w12[i]
+        }
+        sum12 += d11 * w12[10]
+        val d12 = (sum12 % 11) % 10
+        return d11 to d12
+    }
+
+    /** INN-2 (12-digit FNS check digits, confirming) and INN-3 (region soft note). */
+    private fun checkInn(v: Verdicts) {
+        val text = v.value("Licence_number") ?: return
+        val digits = digits(text)
+        if (digits.length != 12) {
+            return
+        }
+        val (d11, d12) = inn12Control(digits.substring(0, 10))
+        val expected = "$d11$d12"
+        v.add("Licence_number", "INN-2", CONFIRMING, digits.substring(10) == expected, expected)
+
+        val code = digits(v.value("Issue_organisation_code"))
+        if (code.length == 4 && code.substring(0, 2) != digits.substring(0, 2)) {
+            v.note(
+                listOf("Licence_number", "Issue_organisation_code"),
+                "INN-3",
+                "INN region ${digits.substring(0, 2)} differs from tax office code $code",
+            )
+        }
+    }
+
     /** SNILS-2 (the check number); its form is SNILS-1 in [checkForms]. */
     private fun checkSnils(v: Verdicts) {
         val text = v.value("Licence_number") ?: return
@@ -501,6 +541,9 @@ public object FieldChecks {
         }
         if (fam == "SNILS") {
             checkSnils(v)
+        }
+        if (fam == "INN") {
+            checkInn(v)
         }
         if (fam == "INTPASSPORT") {
             noteSeriesYear(v)

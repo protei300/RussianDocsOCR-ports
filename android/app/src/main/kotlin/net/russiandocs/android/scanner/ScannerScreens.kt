@@ -448,7 +448,7 @@ fun ScanHomeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Паспорт · Прописка · Загран · СТС · ВУ · СНИЛС",
+                        text = "Паспорт · Прописка · Загран · СТС · ВУ · СНИЛС · ИНН",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,

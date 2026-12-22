@@ -191,6 +191,22 @@ public sealed record OcrOptions
                     "Sex_ru"],
             };
         }
+        if (t.StartsWith("inn", StringComparison.Ordinal))
+        {
+            // Russian individual tax ID certificates and 2026 EGRN extracts
+            // (INN_1999, INN_2011, INN_2017, INN_EGRN_2026; pipeline/options.py::OCROptionsINN).
+            // Licence_number and Issue_organisation_code are read whole without word splitting so
+            // boxed 12-digit / 4-digit cells are not fragmented.
+            return new OcrOptions
+            {
+                NeededSplit = ["Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+                    "Birth_date", "Birth_place_ru", "Issue_date", "Issue_organization_ru"],
+                EnFields = [],
+                RuFields = ["Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+                    "Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
+                    "Issue_organization_ru", "Issue_organisation_code"],
+            };
+        }
         if (t.Contains("birthcert", StringComparison.Ordinal))
         {
             // Birth certificates (pipeline/options.py::OCROptionsBIRTHCERT). ONE branch for both blank

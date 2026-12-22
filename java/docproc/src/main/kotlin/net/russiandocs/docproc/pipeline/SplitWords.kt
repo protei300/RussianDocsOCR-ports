@@ -209,7 +209,7 @@ public object SplitWords {
         latinSupportsSpace: Boolean = false,
         splitLine: (Image) -> Pair<List<Box>, List<Image>>,
     ): SplitResult {
-        val drop = duplicateFieldIndices(fields) + pairedDuplicateIndices(fields.map { it.box })
+        val drop = duplicateFieldIndices(fields, docType) + pairedDuplicateIndices(fields.map { it.box })
 
         var kept = fields.indices.filter { i ->
             i !in drop && options.isOcrField(fields[i].box.label)
@@ -469,12 +469,21 @@ public object SplitWords {
      *
      * The internal passport prints its series and number — and the FMS code — twice, so the detector
      * legitimately returns duplicates and OCR'ing both would read the same value twice.
+     * Similarly, the 2026 EGRN INN extract (`INN_EGRN*`, KND 1122003) prints FIO, birth date, and INN
+     * both in the header and in the summary table.
      *
      * **Strict `>`, so a confidence tie keeps the EARLIER detection.** That matches Python's `max()`, which
      * returns the first maximum. Using `>=` would keep the later one and pick a different crop on any tie.
      */
-    private fun duplicateFieldIndices(fields: List<Field>): Set<Int> {
-        val uniqueFields = listOf("Licence_number", "Issue_organisation_code")
+    private fun duplicateFieldIndices(fields: List<Field>, docType: String = ""): Set<Int> {
+        val uniqueFields = if (docType.uppercase(Locale.ROOT).startsWith("INN_EGRN")) {
+            listOf(
+                "Licence_number", "Issue_organisation_code",
+                "Last_name_ru", "First_name_ru", "Middle_name_ru", "Birth_date",
+            )
+        } else {
+            listOf("Licence_number", "Issue_organisation_code")
+        }
         val drop = HashSet<Int>()
 
         for (label in uniqueFields) {

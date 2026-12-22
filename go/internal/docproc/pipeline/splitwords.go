@@ -170,7 +170,7 @@ func SplitWords(fields []modules.Field, opts OcrOptions,
 	words wordSplitter, docType string, cyrSupportsSpace, latSupportsSpace bool) ([]FieldWords, SplitFlags, []SplitRecord, error) {
 
 	var flags SplitFlags
-	drop := duplicateFieldIndices(fields)
+	drop := duplicateFieldIndices(fields, docType)
 	for i := range pairedDuplicateIndices(fields) {
 		drop[i] = true
 	}
@@ -434,12 +434,18 @@ func widestGap(boxes []postprocess.Box, lineWidth float64) float64 {
 //
 // The internal passport prints its series and number — and the FMS code — twice, so the
 // detector legitimately returns duplicate boxes and OCR'ing both would read the same
-// value twice.
+// value twice. Similarly, the 2026 EGRN INN extract (KND 1122003, INN_EGRN*) prints FIO,
+// birth date and INN both in the header and in the summary table.
 //
 // The tie-break matters: Python's `max(idxs, key=...)` returns the FIRST maximum, so on
 // equal confidence the EARLIER detection survives. Reproduced with a strict `>`.
-func duplicateFieldIndices(fields []modules.Field) map[int]bool {
+func duplicateFieldIndices(fields []modules.Field, docType string) map[int]bool {
 	uniqueFields := []string{"Licence_number", "Issue_organisation_code"}
+	if strings.HasPrefix(strings.ToUpper(docType), "INN_EGRN") {
+		uniqueFields = append(uniqueFields,
+			"Last_name_ru", "First_name_ru", "Middle_name_ru", "Birth_date",
+		)
+	}
 
 	drop := map[int]bool{}
 	for _, field := range uniqueFields {

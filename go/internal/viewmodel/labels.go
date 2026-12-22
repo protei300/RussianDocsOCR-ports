@@ -99,6 +99,12 @@ var (
 		"Birth_date", "Birth_place_ru",
 		"Licence_number", "Issue_date",
 	}
+	innOrder = []string{
+		"Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+		"Birth_date", "Birth_place_ru",
+		"Licence_number", "Issue_date",
+		"Issue_organization_ru", "Issue_organisation_code",
+	}
 	addrOrder = []string{"Address", "Address_has_handwritten"}
 )
 
@@ -111,6 +117,8 @@ var fieldOrder = map[string][]string{
 	"EXTPASSPORTBIO":  extPassportOrder,
 	"DL":              dlOrder,
 	"SNILS":           snilsOrder,
+	"INN":             innOrder,
+	"INN_EGRN":        innOrder,
 }
 
 // BaseDocType strips the era suffix: "INTPASSPORT_2011" -> "INTPASSPORT".

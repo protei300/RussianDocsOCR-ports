@@ -1,5 +1,8 @@
 package net.russiandocs.android.scanner
 
+import net.russiandocs.docproc.pipeline.FieldCheck
+import net.russiandocs.docproc.pipeline.FieldChecks
+import net.russiandocs.docproc.pipeline.FieldVerdict
 import net.russiandocs.docproc.pipeline.LinkedDocuments
 import net.russiandocs.docproc.pipeline.QualityGateReason
 import net.russiandocs.docproc.pipeline.QualityGateResult
@@ -315,5 +318,50 @@ class DocFormattingTest {
             licenceNumberMatch = merged.licenceNumberMatch,
         )
         assertTrue(json.contains("\"licence_number_match\": \"matched\""))
+    }
+
+    @Test
+    fun innTitlesFieldLabelsAndCopyPresets() {
+        assertEquals("Свидетельство ИНН (1999)", DocFormatting.docTitle("INN_1999"))
+        assertEquals("Свидетельство ИНН (2011)", DocFormatting.docTitle("INN_2011"))
+        assertEquals("Свидетельство ИНН (2017)", DocFormatting.docTitle("INN_2017"))
+        assertEquals("Выписка ЕГРН (ИНН 2026)", DocFormatting.docTitle("INN_EGRN_2026"))
+        assertEquals("Свидетельство ИНН", DocFormatting.docTitle("INN"))
+        assertEquals("Свидетельство ИНН", DocFormatting.docTitle("INN_UNKNOWN"))
+
+        for (docType in listOf("INN_1999", "INN_2011", "INN_2017", "INN_EGRN_2026", "INN")) {
+            assertEquals("ИНН", DocFormatting.fieldLabel("Licence_number", docType))
+        }
+        // Negative controls: existing document labels remain unchanged.
+        assertEquals("Номер СНИЛС", DocFormatting.fieldLabel("Licence_number", "SNILS_1996"))
+        assertEquals("Серия и номер", DocFormatting.fieldLabel("Licence_number", "INTPASSPORT_2011"))
+        assertEquals("Номер ВУ", DocFormatting.fieldLabel("Licence_number", "DL_2020"))
+        assertEquals("Серия и номер СТС", DocFormatting.fieldLabel("Licence_number", "STS_2019"))
+
+        val presets = DocFormatting.buildCopyPresets(
+            docType = "INN_EGRN_2026",
+            fields = mapOf(
+                "Last_name_ru" to "ТЕСТОВ",
+                "First_name_ru" to "ИВАН",
+                "Licence_number" to "001234567887",
+            ),
+            normalizedDates = emptyMap(),
+        )
+        val numPreset = presets.firstOrNull { it.id == "num" }
+        assertEquals("ИНН", numPreset?.label)
+        assertEquals("001234567887", numPreset?.text)
+
+        val formatted = DocFormatting.buildFormattedText(
+            docType = "INN_EGRN_2026",
+            fields = mapOf("Licence_number" to "001234567887"),
+        )
+        assertEquals("Выписка ЕГРН (ИНН 2026)\nИНН: 001234567887", formatted)
+
+        val innMismatch = FieldVerdict(
+            status = FieldChecks.MISMATCH,
+            checks = listOf(FieldCheck("INN-2", FieldChecks.CONFIRMING, FieldChecks.MISMATCH, "87")),
+            notes = emptyList(),
+        )
+        assertEquals("Проверьте" to "Ошибка контрольных цифр ИНН", DocFormatting.verdictSummary(innMismatch, "Licence_number"))
     }
 }

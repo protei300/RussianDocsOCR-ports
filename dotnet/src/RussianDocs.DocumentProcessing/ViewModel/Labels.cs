@@ -104,6 +104,14 @@ public static class Labels
         "Licence_number", "Issue_date",
     ];
 
+    private static readonly string[] InnOrder =
+    [
+        "Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+        "Birth_date", "Birth_place_ru",
+        "Licence_number", "Issue_date",
+        "Issue_organization_ru", "Issue_organisation_code",
+    ];
+
     private static readonly string[] AddrOrder = ["Address", "Address_has_handwritten"];
 
     private static readonly Dictionary<string, string[]> FieldOrder = new(StringComparer.Ordinal)
@@ -114,6 +122,8 @@ public static class Labels
         ["EXTPASSPORTBIO"] = ExtPassportOrder,
         ["DL"] = DlOrder,
         ["SNILS"] = SnilsOrder,
+        ["INN"] = InnOrder,
+        ["INN_EGRN"] = InnOrder,
     };
 
     /// <summary>The type without its era suffix. Returns the input unchanged when there is none.</summary>

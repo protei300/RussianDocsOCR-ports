@@ -158,6 +158,9 @@ public data class OcrOptions(
                         "Middle_name_ru", "Sex_ru"),
                 )
             }
+            if (t.startsWith("inn")) {
+                return INN
+            }
             if (t.contains("birthcert")) {
                 // Birth certificates (`pipeline/options.py::OCROptionsBIRTHCERT`). ONE branch for both
                 // blank generations — BIRTHCERT_1998 and BIRTHCERT_2018 (order 167/2018: worded
@@ -193,6 +196,25 @@ public data class OcrOptions(
             }
             return OcrOptions()
         }
+
+        /**
+         * OCR options for Russian individual tax ID certificates and EGRN extracts
+         * (`INN_1999`, `INN_2011`, `INN_2017`, `INN_EGRN_2026`). Port of `OCROptionsINN`.
+         *
+         * All 4 generations reuse the existing TextFields vocabulary: the 12-digit INN maps onto
+         * `Licence_number`, dates can be either DD.MM.YYYY or worded Cyrillic («7 мая 2022 г.»),
+         * so everything routes through the Cyrillic engine. `Licence_number` and
+         * `Issue_organisation_code` are read whole without word splitting so boxed 12-digit / 4-digit
+         * cells are not fragmented.
+         */
+        private val INN = OcrOptions(
+            neededSplit = listOf("Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+                "Birth_date", "Birth_place_ru", "Issue_date", "Issue_organization_ru"),
+            enFields = emptyList(),
+            ruFields = listOf("Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
+                "Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
+                "Issue_organization_ru", "Issue_organisation_code"),
+        )
 
         /**
          * OCR options for the vehicle registration certificate (issue #17): the vehicle side (STS_<year>) and the
