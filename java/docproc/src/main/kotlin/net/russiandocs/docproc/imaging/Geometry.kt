@@ -51,6 +51,8 @@ public class PerspectiveResult(
     public val geometry: net.russiandocs.docproc.geometry.PointMap = net.russiandocs.docproc.geometry.Chain(),
     /** One homography per detected page, in detection order (`page_geometries`); filled for every successful run. */
     public val pageGeometries: List<net.russiandocs.docproc.geometry.PointMap> = emptyList(),
+    /** One expanded photo quad per detected page, in detection order (`page_quads`); filled for two-page spreads. */
+    public val pageQuads: List<List<Pt>> = emptyList(),
 )
 
 /** Quadrilateral geometry: ordering corners, expanding a margin, and the perspective correction. */
@@ -350,6 +352,7 @@ public object Geometry {
                 // Ownership of the original (unresized) per-page images transfers to the returned result —
                 // `_fields_from_pages` reads them at full per-page resolution, not the joining-time scale.
                 val originalPages = pages.map { it.second }
+                val originalQuads = pages.map { it.first }
                 val placed = placements.map { it!! }
                 val geos = matrices.map<Array<DoubleArray>, net.russiandocs.docproc.geometry.PointMap> {
                     net.russiandocs.docproc.geometry.Homography(it)
@@ -358,7 +361,7 @@ public object Geometry {
                 pages.clear()
                 handedOff = true
                 // Every index was filled: `order` is a permutation of `pages.indices`.
-                return PerspectiveResult(joined, true, originalPages, placed, geometry, geos)
+                return PerspectiveResult(joined, true, originalPages, placed, geometry, geos, originalQuads)
             } finally {
                 scaled.forEach { it.close() }
             }

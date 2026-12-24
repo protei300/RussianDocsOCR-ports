@@ -720,8 +720,15 @@ public sealed class Recognizer : IDisposable
             // passes 1, so a background blob can never be stitched in.
             int maxPages = IsSpreadDocType(meta.DocType) ? 2 : 1;
 
-            (Image canvas, List<Point[]>? segments, IMap bordersMap) = timings.Time(Timings.DocDetector,
-                () => _docDetector.PredictTransform(upright, maxPages));
+            BordersResult borders = timings.Time(Timings.DocDetector,
+                () => _docDetector.PredictTransformFull(upright, maxPages));
+            Image canvas = borders.Canvas;
+            List<Point[]>? segments = borders.Segments;
+            IMap bordersMap = borders.Map;
+            foreach (Image p in borders.Pages)
+            {
+                results.Own(p);
+            }
             results.Segments = segments;
 
             // `_register_pages` (pipeline/pages.py) runs here unconditionally — it is TIMED for every document
@@ -735,8 +742,10 @@ public sealed class Recognizer : IDisposable
             // `registered`: a canvas rebuilt from the printed blank was straightened by its own lines
             // already, and the projection-profile deskew is NOT run on top of it (see below).
             bool registered = false;
-            List<Image>? registeredPages = null;
-            Placement[]? registeredPlacements = null;
+            List<Image>? activePages = borders.Pages.Count >= 2 ? borders.Pages : null;
+            List<Point[]>? activePageQuads = borders.PageQuads.Count >= 2 ? borders.PageQuads : null;
+            Placement[]? activePlacements = borders.Placements.Length >= 2 ? borders.Placements : null;
+            IMap[]? activePageMaps = borders.PageGeometries.Length >= 2 ? borders.PageGeometries : null;
             timings.Time(Timings.RegisterPages, () =>
             {
                 string lowered = meta.DocType.ToLowerInvariant();
@@ -769,9 +778,16 @@ public sealed class Recognizer : IDisposable
                         {
                             results.Own(p);
                         }
-                        registeredPages = built.Pages;
-                        registeredPlacements = built.Placements;
+                        activePages = built.Pages;
+                        activePlacements = built.Placements;
                     }
+                    else
+                    {
+                        activePages = null;
+                        activePlacements = null;
+                    }
+                    activePageQuads = null;
+                    activePageMaps = null;
                     registered = true;
                 }
             });
@@ -788,23 +804,43 @@ public sealed class Recognizer : IDisposable
             // Registration straightened the page by its own lines (line_refine, blob-tolerant). The
             // projection-profile deskew is NOT run on top of it: on a small photo it took the dark
             // cushion around a page for text and rotated the straight page
-            // (`pipeline/pages.py::Pipeline._deskew`). The stage still exists, and the canvas is the
-            // registered one.
+            // (`pipeline/pages.py::Pipeline._deskew`). Otherwise, on a non-registered 2+ page spread
+            // (e.g. INTPASSPORTADDR_ALL or EXTPASSPORT*), each page is deskewed independently and
+            // re-stitched so two pages at different tilts do not cancel each other out.
             IMap? deskewMap = null;
+            bool deskewedByPage = false;
             Image deskewed = timings.Time(Timings.Deskew, () =>
             {
                 if (registered)
                 {
                     return canvas.Clone();
                 }
+                if (activePages is { Count: >= 2 }
+                    && activePageQuads is { Count: >= 2 }
+                    && activePageQuads.Count == activePages.Count)
+                {
+                    var dp = DeskewPages(_deskewer, activePages, activePageQuads, activePageMaps);
+                    if (dp is { } built)
+                    {
+                        foreach (Image p in built.Pages)
+                        {
+                            results.Own(p);
+                        }
+                        activePages = built.Pages;
+                        activePlacements = built.Placements;
+                        activePageMaps = built.PageMaps;
+                        bordersMap = built.Map;
+                        deskewedByPage = true;
+                        return built.Canvas;
+                    }
+                }
                 (Image rotated, _, deskewMap) = _deskewer.DeskewWithMap(canvas);
                 return rotated;
             });
             results.Canvas = deskewed;
             // `_deskew` wraps the border map in a chain and adds the rotation (nothing, when the image was
-            // handed on unchanged); a registered canvas is not deskewed and keeps its map as it is. Then the
-            // canvas every later stage reads is the previous one passed through the border map.
-            if (!registered)
+            // handed on unchanged); a registered canvas or per-page deskew already carries its final map.
+            if (!registered && !deskewedByPage)
             {
                 bordersMap = new ChainMap([bordersMap]).Then(deskewMap);
             }
@@ -852,11 +888,11 @@ public sealed class Recognizer : IDisposable
                     ? _migrationFields!
                     : _textFields;
                 if (detector == _textFields
-                    && registeredPages is { Count: >= 2 }
-                    && registeredPlacements is not null
-                    && registeredPlacements.Length == registeredPages.Count)
+                    && activePages is { Count: >= 2 }
+                    && activePlacements is not null
+                    && activePlacements.Length == activePages.Count)
                 {
-                    return FieldsFromPages(detector, registeredPages, registeredPlacements,
+                    return FieldsFromPages(detector, activePages, activePlacements,
                         ocrOptions.NeedsLicenceRotation);
                 }
                 List<Field> detected = detector.PredictTransform(deskewed, ocrOptions.NeedsLicenceRotation);
@@ -1785,6 +1821,64 @@ public sealed class Recognizer : IDisposable
                 ?? throw new InvalidOperationException($"pipeline: {names[i].Key} produced no verdict");
         }
         return quality;
+    }
+
+    internal readonly record struct DeskewedPages(
+        Image Canvas,
+        List<Image> Pages,
+        Placement[] Placements,
+        IMap Map,
+        IMap[] PageMaps);
+
+    /// <summary>
+    /// Deskews each page of a non-registered multi-page spread independently and re-stitches the
+    /// canvas (<c>pipeline/pages.py::Pipeline._deskew</c>, <c>len(pages) &gt;= 2</c> branch).
+    /// </summary>
+    internal static DeskewedPages? DeskewPages(
+        DocDeskewer deskewer,
+        IReadOnlyList<Image> pages,
+        IReadOnlyList<Point[]> pageQuads,
+        IReadOnlyList<IMap>? pageMaps)
+    {
+        if (pages.Count < 2 || pageQuads.Count != pages.Count)
+        {
+            return null;
+        }
+        var deskPages = new List<Image>(pages.Count);
+        var turnedMaps = new IMap[pages.Count];
+        bool handedOff = false;
+        try
+        {
+            for (int i = 0; i < pages.Count; i++)
+            {
+                (Image d, _, IMap? turn) = deskewer.DeskewWithMap(pages[i]);
+                deskPages.Add(d);
+                ChainMap own = (pageMaps is not null && i < pageMaps.Count && pageMaps[i] is not null)
+                    ? new ChainMap([pageMaps[i]])
+                    : new ChainMap();
+                turnedMaps[i] = own.Then(turn);
+            }
+            (Image? stitched, Placement[] placements) = Geometry.StitchPagesPlaced(
+                deskPages, pageQuads, StackDirection.Auto);
+            if (stitched is null)
+            {
+                return null;
+            }
+            (int W, int H)[] sizes = [.. deskPages.Select(p => (p.Width, p.Height))];
+            IMap stitchedMap = Stitched.Geometry(sizes, placements, turnedMaps);
+            handedOff = true;
+            return new DeskewedPages(stitched, deskPages, placements, stitchedMap, turnedMaps);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                foreach (Image p in deskPages)
+                {
+                    p.Dispose();
+                }
+            }
+        }
     }
 
     /// <summary>

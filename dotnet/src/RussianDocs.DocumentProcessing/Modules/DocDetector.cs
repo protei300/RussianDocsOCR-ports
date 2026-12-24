@@ -9,6 +9,20 @@ using RussianDocs.DocumentProcessing.Tensors;
 namespace RussianDocs.DocumentProcessing.Modules;
 
 /// <summary>
+/// Everything <c>DocDetector.predict_transform</c> returns in the reference: the corrected canvas,
+/// selected contours, canvas map and — for a genuine two-page spread — the individual pre-resize
+/// pages, their photo quads, stitch placements and per-page maps.
+/// </summary>
+public sealed record BordersResult(
+    Image Canvas,
+    List<Point[]>? Segments,
+    IMap Map,
+    List<Image> Pages,
+    List<Point[]> PageQuads,
+    Placement[] Placements,
+    IMap[] PageGeometries);
+
+/// <summary>
 /// Finds the document's borders and returns the perspective-corrected canvas.
 /// </summary>
 public sealed class DocDetector : IDisposable
@@ -62,10 +76,25 @@ public sealed class DocDetector : IDisposable
     /// </summary>
     public (Image Canvas, List<Point[]>? Segments, IMap Map) PredictTransform(Image image, int maxPages)
     {
+        BordersResult res = PredictTransformFull(image, maxPages);
+        foreach (Image page in res.Pages)
+        {
+            page.Dispose();
+        }
+        return (res.Canvas, res.Segments, res.Map);
+    }
+
+    /// <summary>
+    /// Same as <see cref="PredictTransform"/>, plus the individual pre-resize pages, their expanded
+    /// photo quads, stitch placements and per-page maps for a two-page spread. Ownership of
+    /// <see cref="BordersResult.Pages"/> moves to the caller.
+    /// </summary>
+    public BordersResult PredictTransformFull(Image image, int maxPages)
+    {
         (List<Box> _, List<Point[]> segments) = _model.Predict(image);
         if (segments.Count == 0)
         {
-            return (image.Clone(), null, new ChainMap());
+            return new BordersResult(image.Clone(), null, new ChainMap(), [], [], [], []);
         }
 
         // First drop segments without ink (a scanner lid, a blank sheet next to the document), THEN
@@ -75,19 +104,26 @@ public sealed class DocDetector : IDisposable
         List<int> kept = SelectPages(segments, maxPages);
         if (kept.Count == 0)
         {
-            return (image.Clone(), null, new ChainMap());
+            return new BordersResult(image.Clone(), null, new ChainMap(), [], [], [], []);
         }
 
         var chosen = kept.Select(i => segments[i]).ToList();
-        (Image? warped, bool ok, IMap? map) = Geometry.FixPerspective(image,
+        PerspectiveResult res = Geometry.FixPerspectiveFull(image,
             chosen.Cast<IReadOnlyList<Point>>().ToList(), StackDirection.Auto,
             Geometry.DocMarginFraction);
 
         // The map of the canvas back to `image` (`geometry` in the reference's result): the pages' warps,
         // their resize and their place on the canvas; an empty chain when `image` came back as it is.
-        return ok && warped is not null
-            ? (warped, chosen, map ?? new ChainMap())
-            : (image.Clone(), chosen, new ChainMap());
+        if (res.Ok && res.Canvas is not null)
+        {
+            return new BordersResult(res.Canvas, chosen, res.Map ?? new ChainMap(),
+                res.Pages, res.PageQuads, res.Placements, res.PageGeometries);
+        }
+        foreach (Image page in res.Pages)
+        {
+            page.Dispose();
+        }
+        return new BordersResult(image.Clone(), chosen, new ChainMap(), [], [], [], []);
     }
 
     /// <summary>

@@ -231,6 +231,42 @@ class GeometryTests {
         }
     }
 
+    @Test
+    fun deskewPagesStraightensOppositelyTiltedSpreadPagesAndMapsMarksBack() {
+        // Two-page spread where page 0 is tilted +5° and page 1 is tilted -5°:
+        // whole-canvas deskew cannot straighten both, whereas per-page deskew straightens each page
+        // independently and maps both marks back through the stitched geometry.
+        canvas(800, 600, doubleArrayOf(245.0, 245.0, 245.0)).use { page0 ->
+            canvas(800, 600, doubleArrayOf(245.0, 245.0, 245.0)).use { page1 ->
+                lines(page0, 40, 540, 5.0)
+                circle(page0, 433, 287, 5)
+                lines(page1, 40, 540, -5.0)
+                circle(page1, 280, 310, 5)
+
+                val q0 = listOf(Pt(100.0, 50.0), Pt(900.0, 50.0), Pt(900.0, 650.0), Pt(100.0, 650.0))
+                val q1 = listOf(Pt(100.0, 700.0), Pt(900.0, 700.0), Pt(900.0, 1300.0), Pt(100.0, 1300.0))
+                val geos = listOf<PointMap>(Offset(-100.0, -50.0), Offset(-100.0, -700.0))
+
+                val deskewer = DocDeskewer.forPipeline()
+                val dp = net.russiandocs.docproc.pipeline.Recognizer.deskewPages(
+                    deskewer, listOf(page0, page1), listOf(q0, q1), geos,
+                )!!
+                try {
+                    assertEquals(2, dp.pages.size)
+                    assertTrue(abs(deskewer.findAngle(dp.pages[0])) < 1.0,
+                        "page 0 should be straightened, residual=${deskewer.findAngle(dp.pages[0])}")
+                    assertTrue(abs(deskewer.findAngle(dp.pages[1])) < 1.0,
+                        "page 1 should be straightened, residual=${deskewer.findAngle(dp.pages[1])}")
+                    val mapped = marks(dp.canvas).map { one(dp.geometry, it) }
+                    assertLands(mapped, listOf(Pt(533.5, 337.5), Pt(380.5, 1010.5)), 1.5)
+                } finally {
+                    dp.canvas.close()
+                    dp.pages.forEach { it.close() }
+                }
+            }
+        }
+    }
+
     /** A smooth vertical displacement map, the shape line_dewarp fits: a bow across the page. */
     private fun bend(width: Int, height: Int, amplitude: Float): FloatArray {
         val v = FloatArray(width * height)

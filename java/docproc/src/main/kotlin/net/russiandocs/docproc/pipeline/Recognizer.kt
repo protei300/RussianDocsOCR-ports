@@ -894,19 +894,37 @@ public class Recognizer(
             // their own lines (line_refine, blob-tolerant), and the projection-profile deskew on top of them took
             // the dark cushion around a small page for text and rotated a straight page by 6 degrees, garbling
             // the MRZ (conformance case 12_CR_INTPASSPORT_2011, measured 2026-09-17). The same holds for a card
-            // straightened by its printed blank. The stage is still emitted, with the canvas as it stands.
+            // straightened by its printed blank. Otherwise, on a non-registered 2+ page spread (e.g.
+            // INTPASSPORTADDR_ALL or EXTPASSPORT*), each page is deskewed independently and re-stitched so two
+            // pages at different tilts do not cancel each other out.
             val deskewStart = System.nanoTime()
             // The map of the border canvas back to the image the border stage received (`_borders_geometry`): the
-            // registrar's own when it rebuilt the canvas, else the border warp's followed by the deskew's rotation.
+            // registrar's own when it rebuilt the canvas, else per-page deskew's stitched map (for 2+ page spreads),
+            // else the border warp's followed by the whole-canvas deskew rotation.
             val bordersGeometry: PointMap
             val deskewed: Image
+            var activePages = registered.pages
+            var activePlacements = registered.placements
             if (registered !== borders) {
                 deskewed = effectiveCanvas
                 bordersGeometry = registered.geometry
             } else {
-                val (turned, _, rotation) = deskewer.deskewWithGeometry(effectiveCanvas)
-                deskewed = results.own(turned)
-                bordersGeometry = Chain(listOf(borders.geometry)).then(rotation)
+                val perPage = if (borders.pages.size >= 2 && borders.pageQuads.size == borders.pages.size) {
+                    deskewPages(deskewer, borders.pages, borders.pageQuads, borders.pageGeometries)
+                } else {
+                    null
+                }
+                if (perPage != null) {
+                    perPage.pages.forEach { results.own(it) }
+                    deskewed = results.own(perPage.canvas)
+                    activePages = perPage.pages
+                    activePlacements = perPage.placements
+                    bordersGeometry = perPage.geometry
+                } else {
+                    val (turned, _, rotation) = deskewer.deskewWithGeometry(effectiveCanvas)
+                    deskewed = results.own(turned)
+                    bordersGeometry = Chain(listOf(borders.geometry)).then(rotation)
+                }
             }
             val preBordersGeometry = geometry
             geometry = geometry.then(bordersGeometry)
@@ -947,8 +965,8 @@ public class Recognizer(
             val fieldsStart = System.nanoTime()
             // `pipeline/fields.py::Pipeline._fields_detector`: a genuine two-page spread (internal passport) is read
             // PAGE BY PAGE — the detector's 640x640 input gives a stitched spread only half of itself per
-            // page — using the pages `_doc_detector`/`_register_pages` rectified, with each page's own boxes
-            // moved onto the (deskewed) canvas by its `Placement`. Everything else keeps the single
+            // page — using the pages `_doc_detector`/`_register_pages`/`_deskew` produced, with each page's own
+            // boxes moved onto the (deskewed) canvas by its `Placement`. Everything else keeps the single
             // whole-canvas call. The `placements.size == pages.size` check mirrors the reference's defensive
             // equal-length check, which is never false here since both come from the same call ([Geometry.
             // fixPerspective] or [registerPages]/[Geometry.stitchPages]).
@@ -968,8 +986,8 @@ public class Recognizer(
                 }
             } else {
                 withTextFields { tf ->
-                    if (registered.pages.size >= 2 && registered.placements.size == registered.pages.size) {
-                        fieldsFromPages(tf, registered.pages, registered.placements, ocrOptions.needsLicenceRotation).toMutableList()
+                    if (activePages.size >= 2 && activePlacements.size == activePages.size) {
+                        fieldsFromPages(tf, activePages, activePlacements, ocrOptions.needsLicenceRotation).toMutableList()
                     } else {
                         tf.predictTransform(deskewed, ocrOptions.needsLicenceRotation).toMutableList().also {
                             for (f in it) {
@@ -1912,6 +1930,52 @@ public class Recognizer(
         public const val TIMING_OCR: String = "_ocr"
         public const val TIMING_ADDRESS_LINES: String = "_address_lines"
         public const val TIMING_REGISTRATION_STAMPS: String = "_registration_stamps"
+
+        internal class DeskewedPages(
+            val canvas: Image,
+            val pages: List<Image>,
+            val placements: List<Placement>,
+            val geometry: PointMap,
+            val pageGeometries: List<PointMap>,
+        )
+
+        /**
+         * Deskews each page of a non-registered multi-page spread independently and re-stitches the canvas
+         * (`pipeline/pages.py::Pipeline._deskew`, `len(pages) >= 2` branch).
+         */
+        internal fun deskewPages(
+            deskewer: DocDeskewer,
+            pages: List<Image>,
+            pageQuads: List<List<Pt>>,
+            pageGeometries: List<PointMap>,
+        ): DeskewedPages? {
+            if (pages.size < 2 || pageQuads.size != pages.size) {
+                return null
+            }
+            val deskPages = ArrayList<Image>(pages.size)
+            val turnedGeos = ArrayList<PointMap>(pages.size)
+            var handedOff = false
+            try {
+                for (i in pages.indices) {
+                    val (d, _, turn) = deskewer.deskewWithGeometry(pages[i])
+                    deskPages += d
+                    val own = if (i < pageGeometries.size) Chain(listOf(pageGeometries[i])) else Chain()
+                    turnedGeos += own.then(turn)
+                }
+                val (stitched, placements) = Geometry.stitchPages(deskPages, pageQuads, StackDirection.AUTO)
+                if (stitched == null) {
+                    return null
+                }
+                val stitchedGeo = Geometry.stitchedGeometry(
+                    deskPages.map { it.width to it.height }, placements, turnedGeos)
+                handedOff = true
+                return DeskewedPages(stitched, deskPages, placements, stitchedGeo, turnedGeos)
+            } finally {
+                if (!handedOff) {
+                    deskPages.forEach { it.close() }
+                }
+            }
+        }
 
         private val json = Json { encodeDefaults = true; explicitNulls = true }
     }

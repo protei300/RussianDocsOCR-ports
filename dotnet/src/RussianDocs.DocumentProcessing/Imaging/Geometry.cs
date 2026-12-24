@@ -13,6 +13,19 @@ public enum StackDirection
 }
 
 /// <summary>
+/// What <see cref="Geometry.FixPerspectiveFull"/> produces: the stitched canvas plus — for a
+/// two-page spread — the individual pre-resize pages, their photo quads, placements and per-page maps.
+/// </summary>
+public sealed record PerspectiveResult(
+    Image? Canvas,
+    bool Ok,
+    IMap? Map,
+    List<Image> Pages,
+    List<Point[]> PageQuads,
+    Placement[] Placements,
+    IMap[] PageGeometries);
+
+/// <summary>
 /// Quadrilateral geometry: ordering corners, expanding a margin, and the perspective correction.
 /// </summary>
 public static class Geometry
@@ -220,6 +233,22 @@ public static class Geometry
     public static (Image? Canvas, bool Ok, IMap? Map) FixPerspective(Image image,
         IReadOnlyList<IReadOnlyList<Point>> segments, StackDirection direction, double margin)
     {
+        PerspectiveResult result = FixPerspectiveFull(image, segments, direction, margin);
+        foreach (Image page in result.Pages)
+        {
+            page.Dispose();
+        }
+        return (result.Canvas, result.Ok, result.Map);
+    }
+
+    /// <summary>
+    /// Same as <see cref="FixPerspective"/>, plus — for a two-page spread — the individual
+    /// pre-resize pages, their expanded photo quads, placements and per-page homographies.
+    /// Ownership of <see cref="PerspectiveResult.Pages"/> moves to the caller.
+    /// </summary>
+    public static PerspectiveResult FixPerspectiveFull(Image image,
+        IReadOnlyList<IReadOnlyList<Point>> segments, StackDirection direction, double margin)
+    {
         var pages = new List<(Point[] Quad, Image Warped, double[,] Matrix)>();
         try
         {
@@ -259,7 +288,7 @@ public static class Geometry
 
             if (pages.Count == 0)
             {
-                return (null, false, null);
+                return new PerspectiveResult(null, false, null, [], [], [], []);
             }
             IMap[] pageMaps = [.. pages.Select(pg => (IMap)new HomographyMap(pg.Matrix))];
             (int W, int H)[] sizes = [.. pages.Select(pg => (pg.Warped.Width, pg.Warped.Height))];
@@ -267,7 +296,14 @@ public static class Geometry
             {
                 Image only = pages[0].Warped;
                 pages.Clear(); // ownership moves to the caller
-                return (only, true, Stitched.Geometry(sizes, [new Placement(1.0, 0.0, 0.0)], pageMaps));
+                return new PerspectiveResult(
+                    only,
+                    true,
+                    Stitched.Geometry(sizes, [new Placement(1.0, 0.0, 0.0)], pageMaps),
+                    [],
+                    [],
+                    [],
+                    pageMaps);
             }
 
             // Direction from the FIRST TWO pages' centroids only, matching the reference. A wider
@@ -311,7 +347,17 @@ public static class Geometry
                     joined.Dispose();
                     joined = combined;
                 }
-                return (joined, true, Stitched.Geometry(sizes, placements, pageMaps));
+                List<Image> rawPages = [.. pages.Select(pg => pg.Warped)];
+                List<Point[]> rawQuads = [.. pages.Select(pg => pg.Quad)];
+                pages.Clear(); // ownership of rawPages moves to the caller
+                return new PerspectiveResult(
+                    joined,
+                    true,
+                    Stitched.Geometry(sizes, placements, pageMaps),
+                    rawPages,
+                    rawQuads,
+                    placements,
+                    pageMaps);
             }
             finally
             {
@@ -323,7 +369,7 @@ public static class Geometry
         }
         catch (ArgumentException)
         {
-            return (null, false, null);
+            return new PerspectiveResult(null, false, null, [], [], [], []);
         }
         finally
         {

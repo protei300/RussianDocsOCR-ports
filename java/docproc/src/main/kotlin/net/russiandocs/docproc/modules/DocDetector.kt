@@ -41,6 +41,8 @@ public class BordersResult(
     public val geometry: net.russiandocs.docproc.geometry.PointMap = net.russiandocs.docproc.geometry.Chain(),
     /** One map per page, back to the image the border stage received (`page_geometries`). */
     public val pageGeometries: List<net.russiandocs.docproc.geometry.PointMap> = emptyList(),
+    /** One expanded photo quad per page, in detection order (`page_quads`), for per-page deskew re-stitching. */
+    public val pageQuads: List<List<Pt>> = emptyList(),
 )
 
 /** Finds the document's borders and returns the perspective-corrected canvas. */
@@ -98,7 +100,7 @@ public class DocDetector(
 
         return if (result.ok && result.canvas != null) {
             BordersResult(result.canvas, chosen, result.pages, result.placements, result.geometry,
-                result.pageGeometries)
+                result.pageGeometries, result.pageQuads)
         } else {
             // `fixPerspective` never hands pages off on a failed warp — `ok=false` only on its
             // zero-page and exception paths, both of which return `pages=emptyList()`.

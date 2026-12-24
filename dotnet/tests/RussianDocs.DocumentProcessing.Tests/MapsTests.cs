@@ -301,4 +301,78 @@ public class MapsTests
             new[] { 10.0, 20.0 }, new[] { 60.0, 20.0 }, new[] { 60.0, 40.0 }, new[] { 10.0, 40.0 },
         }));
     }
+
+    private static Image MakeTiltedLinesPage(int width, int height, double angleDeg, int markX, int markY)
+    {
+        var mat = new Mat(height, width, MatType.CV_8UC3, new Scalar(245, 245, 245));
+        double slope = Math.Tan(angleDeg * Math.PI / 180.0);
+        for (int y = 40; y <= height - 60; y += 30)
+        {
+            int y0 = (int)Math.Round(y - slope * (width / 2.0 - 40));
+            int y1 = (int)Math.Round(y + slope * (width / 2.0 - 40));
+            Cv2.Line(mat, new OpenCvSharp.Point(40, y0), new OpenCvSharp.Point(width - 40, y1),
+                new Scalar(20, 20, 20), 4);
+        }
+        Cv2.Circle(mat, new OpenCvSharp.Point(markX, markY), 5, new Scalar(230, 20, 20), -1);
+        return Image.Wrap(mat);
+    }
+
+    private static List<Point> FindRedMarks(Image img)
+    {
+        using var mask = new Mat();
+        Cv2.InRange(img.Mat, new Scalar(160, 0, 0), new Scalar(255, 90, 90), mask);
+        using var labels = new Mat();
+        using var stats = new Mat();
+        using var centroids = new Mat();
+        int count = Cv2.ConnectedComponentsWithStats(mask, labels, stats, centroids);
+        var pts = new List<Point>();
+        for (int i = 1; i < count; i++)
+        {
+            if (stats.At<int>(i, (int)ConnectedComponentsTypes.Area) >= 5)
+            {
+                pts.Add(new Point(centroids.At<double>(i, 0) + 0.5, centroids.At<double>(i, 1) + 0.5));
+            }
+        }
+        return pts;
+    }
+
+    [Test]
+    public void DeskewPages_StraightensOppositelyTiltedSpreadPages_AndMapsMarksBack()
+    {
+        using Image page0 = MakeTiltedLinesPage(800, 600, 5.0, 433, 287);
+        using Image page1 = MakeTiltedLinesPage(800, 600, -5.0, 280, 310);
+
+        Point[] q0 = [new(100, 50), new(900, 50), new(900, 650), new(100, 650)];
+        Point[] q1 = [new(100, 700), new(900, 700), new(900, 1300), new(100, 1300)];
+        IMap[] geos = [new OffsetMap(-100, -50), new OffsetMap(-100, -700)];
+
+        DocDeskewer deskewer = DocDeskewer.ForPipeline();
+        Recognizer.DeskewedPages? dp = Recognizer.DeskewPages(deskewer, [page0, page1], [q0, q1], geos);
+        Assert.That(dp, Is.Not.Null);
+        try
+        {
+            Recognizer.DeskewedPages built = dp!.Value;
+            Assert.That(built.Pages.Count, Is.EqualTo(2));
+            Assert.That(Math.Abs(deskewer.FindAngle(built.Pages[0])), Is.LessThan(1.0));
+            Assert.That(Math.Abs(deskewer.FindAngle(built.Pages[1])), Is.LessThan(1.0));
+
+            List<Point> found = FindRedMarks(built.Canvas);
+            Assert.That(found.Count, Is.EqualTo(2));
+            Point[] back = [.. found.Select(pt => built.Map.ToInput([pt])![0])];
+            foreach (Point expected in new Point[] { new(533.5, 337.5), new(380.5, 1010.5) })
+            {
+                Point nearest = back.OrderBy(p => Geometry.Distance(p, expected)).First();
+                Assert.That(nearest.X, Is.EqualTo(expected.X).Within(1.5));
+                Assert.That(nearest.Y, Is.EqualTo(expected.Y).Within(1.5));
+            }
+        }
+        finally
+        {
+            dp!.Value.Canvas.Dispose();
+            foreach (Image p in dp.Value.Pages)
+            {
+                p.Dispose();
+            }
+        }
+    }
 }
