@@ -139,6 +139,15 @@ func nameCharsFor(family string) func(rune) bool {
 	}
 }
 
+// visaChecks maps Russian visa page fields to the check ID comparing them with the zone.
+var visaChecks = map[string]string{
+	"Licence_number": "VISA-2",
+	"Birth_date":     "VISA-3",
+	"Visa_number":    "VISA-4",
+	"Sex_en":         "VISA-5",
+	"Sex_ru":         "VISA-5",
+}
+
 // FieldFamily is family(): the document family the checks are defined for, or "". Order
 // matters as in MakeOcrOptions: the registration page and the licence back side contain the
 // names of the families they are not. Everything outside the measured families gets `unchecked`
@@ -148,7 +157,7 @@ func FieldFamily(docType string) string {
 	if strings.Contains(label, "INTPASSPORTADDR") || strings.Contains(label, "DLBACK") {
 		return ""
 	}
-	for _, name := range []string{"INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN"} {
+	for _, name := range []string{"INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN", "VISARUS"} {
 		if strings.HasPrefix(label, name) {
 			return name
 		}
@@ -290,10 +299,10 @@ func digitsOf(text string) string {
 	return b.String()
 }
 
-// checkDates is GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3.
+// checkDates is GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3, VISA-6.
 func checkDates(v *verdicts, fam string, today calDate) {
 	fields := dateFieldNames
-	if fam == "MIGRATIONCARD" {
+	if fam == "MIGRATIONCARD" || fam == "VISARUS" {
 		fields = migrationDateFieldNames
 	}
 	dates := map[string]calDate{}
@@ -301,6 +310,9 @@ func checkDates(v *verdicts, fam string, today calDate) {
 		text := v.value(name)
 		if text == "" {
 			continue
+		}
+		if fam == "VISARUS" {
+			text = VisaDate(name, text)
 		}
 		parsed, ok := asCalDate(name, text)
 		// GEN-1: every reference date in samples/ converts (309 of 309), so a reading that
@@ -311,7 +323,7 @@ func checkDates(v *verdicts, fam string, today calDate) {
 		}
 	}
 
-	if fam == "MIGRATIONCARD" {
+	if fam == "MIGRATIONCARD" || fam == "VISARUS" {
 		birth, hasBirth := dates["Birth_date"]
 		stayFrom, hasStayFrom := dates["Stay_from"]
 		stayTo, hasStayTo := dates["Stay_to"]
@@ -322,7 +334,11 @@ func checkDates(v *verdicts, fam string, today calDate) {
 			v.add([]string{"Birth_date", "Stay_from"}, "GEN-2", CheckRefuting, birth.before(stayFrom), nil)
 		}
 		if hasStayFrom && hasStayTo {
-			v.add([]string{"Stay_from", "Stay_to"}, "MIG-3", CheckRefuting, !stayFrom.after(stayTo), nil)
+			checkID := "MIG-3"
+			if fam == "VISARUS" {
+				checkID = "VISA-6"
+			}
+			v.add([]string{"Stay_from", "Stay_to"}, checkID, CheckRefuting, !stayFrom.after(stayTo), nil)
 		}
 		return
 	}
@@ -426,7 +442,7 @@ func checkMrz(v *verdicts, fam string, today calDate) {
 	internal := fam == "INTPASSPORT"
 	// The layout is chosen by the classifier's type, not by the zone's own first characters,
 	// which may be misread.
-	zone := parseMrzAt(mrzText, internal, today)
+	zone := parseMrzAt(mrzText, &internal, today)
 
 	trusted := func(parts ...string) bool {
 		for _, p := range parts {
@@ -565,6 +581,24 @@ func checkMrz(v *verdicts, fam string, today calDate) {
 	}
 }
 
+// checkVisa is VISA-1 .. VISA-5 (docs/validation-checks.md, section VISARUS).
+func checkVisa(v *verdicts, today calDate) {
+	mrzText := v.value("MRZ")
+	if mrzText == "" {
+		return
+	}
+	checked := validateVisaMrzAt(mrzText, today)
+	// The nationality and the sex have no digit, so for the zone as a whole the digits can
+	// refute but not confirm - as MRZ-1 for the passports.
+	v.addOne("MRZ", "VISA-1", CheckRefuting, checked.OK)
+	for _, item := range VisaPageAgreement(checked.Fields, v.ocr) {
+		// A part whose own digit failed is no reference for the page.
+		if item.Part == "" || checked.Checks[item.Part] == checkOK {
+			v.addRef(item.Field, visaChecks[item.Field], CheckConfirming, item.Agrees, item.Reference)
+		}
+	}
+}
+
 // snilsControl is the SNILS check number over nine digits (weights 9..1, mod 101).
 func snilsControl(body string) int {
 	total := 0
@@ -692,6 +726,9 @@ func FieldChecks(ocr map[string]string, docType string, today time.Time) map[str
 	checkForms(v, fam)
 	if fam == "INTPASSPORT" || fam == "EXTPASSPORT" {
 		checkMrz(v, fam, now)
+	}
+	if fam == "VISARUS" {
+		checkVisa(v, now)
 	}
 	if fam == "SNILS" {
 		checkSnils(v)

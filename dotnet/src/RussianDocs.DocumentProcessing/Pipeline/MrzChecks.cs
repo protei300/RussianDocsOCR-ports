@@ -2,10 +2,10 @@ namespace RussianDocs.DocumentProcessing.Pipeline;
 
 /// <summary>
 /// ICAO 9303 check digits and the parts of a machine-readable zone the per-field verdicts lean on.
-/// Port of the used part of <c>validation/mrz.py</c>: <c>check_digit</c>, <c>validate_mrz</c>,
-/// <c>parse_mrz</c> (with the internal passport's optional data), <c>printed_number</c>,
-/// <c>numbers_agree</c> and <c>_mrz_date</c>. <c>cross_check</c> and <c>validate</c> are not ported:
-/// nothing in the port calls them.
+/// Port of <c>validation/mrz.py</c>: <c>check_digit</c>, <c>validate_mrz</c>, <c>parse_mrz</c>
+/// (with the internal passport's optional data), <c>printed_number</c>, <c>numbers_agree</c>,
+/// <c>cross_check</c>, <c>validate</c> (which dispatches Russian visa zones to <see cref="VisaMrz"/>)
+/// and <c>_mrz_date</c>.
 ///
 /// <para>
 /// Pure functions of a string. The only outside input is the current year, which decides the century of
@@ -32,6 +32,31 @@ public static class MrzChecks
     /// <summary>The verdict of one check digit: <c>ok</c>, <c>failed</c> or <c>not_applicable</c>.</summary>
     public const string Ok = "ok";
 
+    /// <summary>
+    /// Cyrillic to zone characters of the internal passport's top MRZ line, FMS order No. 279
+    /// (2011-06-30), the "modernised clear" table: letters with no Latin counterpart become digits.
+    /// The Russian visa writes its names the same way (<see cref="VisaMrz"/>).
+    /// </summary>
+    public static readonly IReadOnlyDictionary<char, char> ZoneLetters = new Dictionary<char, char>
+    {
+        ['А'] = 'A', ['Б'] = 'B', ['В'] = 'V', ['Г'] = 'G', ['Д'] = 'D', ['Е'] = 'E', ['Ё'] = '2',
+        ['Ж'] = 'J', ['З'] = 'Z', ['И'] = 'I', ['Й'] = 'Q', ['К'] = 'K', ['Л'] = 'L', ['М'] = 'M',
+        ['Н'] = 'N', ['О'] = 'O', ['П'] = 'P', ['Р'] = 'R', ['С'] = 'S', ['Т'] = 'T', ['У'] = 'U',
+        ['Ф'] = 'F', ['Х'] = 'H', ['Ц'] = 'C', ['Ч'] = '3', ['Ш'] = '4', ['Щ'] = 'W', ['Ъ'] = 'X',
+        ['Ы'] = 'Y', ['Ь'] = '9', ['Э'] = '6', ['Ю'] = '7', ['Я'] = '8',
+    };
+
+    /// <summary>
+    /// Sex as printed to the zone's letter. Matched on the whole normalized token so arbitrary words
+    /// starting with «М» or «Ж» cannot pass MRZ-7 or VISA-5.
+    /// </summary>
+    public static readonly IReadOnlyDictionary<string, string> SexTokens =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["М"] = "M", ["Ж"] = "F", ["M"] = "M", ["F"] = "F",
+            ["МУЖ"] = "M", ["МУЖ."] = "M", ["ЖЕН"] = "F", ["ЖЕН."] = "F",
+        };
+
     /// <summary>TD3 line-2 layout: (name, payload start, payload end, check-digit position).</summary>
     private static readonly (string Name, int Start, int End, int DigitPos)[] Line2Fields =
     [
@@ -49,8 +74,20 @@ public static class MrzChecks
 
     private const int CompositePos = 43;
 
-    /// <summary>Result of <see cref="Validate"/>: the overall flag and a verdict per check digit.</summary>
-    public sealed record Validation(bool Ok, IReadOnlyDictionary<string, string> Checks);
+    /// <summary>Result of MRZ checksum validation: overall flag, per-digit verdicts, and parsed fields.</summary>
+    public sealed record Validation(
+        bool Ok,
+        IReadOnlyDictionary<string, string> Checks,
+        int Lines = 0,
+        string? Error = null,
+        IReadOnlyDictionary<string, string?>? Fields = null,
+        bool NameRepaired = false);
+
+    /// <summary>Result of MRZ-vs-visual cross-check: <see cref="Ok"/> is null when no fields were compared.</summary>
+    public sealed record CrossCheckResult(bool? Ok, IReadOnlyDictionary<string, string> Checks);
+
+    /// <summary>Both MRZ checks for one document's OCR dictionary (<c>mrz.validate</c>).</summary>
+    public sealed record DocumentValidation(Validation MrzChecksum, CrossCheckResult MrzVsVisual);
 
     // ---- Python str helpers --------------------------------------------------------------------
 
@@ -112,11 +149,11 @@ public static class MrzChecks
         return b <= a ? "" : s[a..b];
     }
 
-    private static bool IsAsciiDigit(char c) => c is >= '0' and <= '9';
+    internal static bool IsAsciiDigit(char c) => c is >= '0' and <= '9';
 
     private static bool AllAsciiDigits(string s) => s.Length > 0 && s.All(IsAsciiDigit);
 
-    private static string? NullIfEmpty(string s) => s.Length == 0 ? null : s;
+    internal static string? NullIfEmpty(string s) => s.Length == 0 ? null : s;
 
     // ---- check digits ----------------------------------------------------------------------------
 
@@ -173,7 +210,7 @@ public static class MrzChecks
         return lines;
     }
 
-    private static bool IsMrzChar(char c) => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or Filler;
+    internal static bool IsMrzChar(char c) => c is >= 'A' and <= 'Z' or >= '0' and <= '9' or Filler;
 
     /// <summary>
     /// A field the document does not carry: all filler, filler in place of the digit. This is what an
@@ -188,18 +225,18 @@ public static class MrzChecks
     /// means characters were lost, which is itself a finding. <see cref="Validation.Checks"/> then holds
     /// no digits at all.
     /// </summary>
-    public static Validation Validate(string mrzText)
+    public static Validation Validate(string mrzText, DateOnly? today = null)
     {
         List<string> lines = SplitLines(mrzText);
         var checks = new Dictionary<string, string>(StringComparer.Ordinal);
         if (lines.Count != 2)
         {
-            return new Validation(false, checks);
+            return new Validation(false, checks, lines.Count, "expected 2 lines");
         }
         string line2 = lines[1];
         if (line2.Length != LineLen || !line2.All(IsMrzChar))
         {
-            return new Validation(false, checks);
+            return new Validation(false, checks, lines.Count, $"line 2 malformed (len={line2.Length})");
         }
 
         foreach ((string name, int start, int end, int digitPos) in Line2Fields)
@@ -222,7 +259,9 @@ public static class MrzChecks
             ? Ok
             : "failed";
 
-        return new Validation(checks.Values.All(v => v != "failed"), checks);
+        int year = (today ?? DateOnly.FromDateTime(DateTime.Now)).Year;
+        return new Validation(checks.Values.All(v => v != "failed"), checks, lines.Count, null,
+            Parse(mrzText, null, year));
     }
 
     // ---- parsing ---------------------------------------------------------------------------------
@@ -362,5 +401,87 @@ public static class MrzChecks
             return pageDigits.EndsWith(zoneNumber, StringComparison.Ordinal);
         }
         return zoneNumber == pageDigits;
+    }
+
+    private static string Digits(string? text) =>
+        string.IsNullOrEmpty(text) ? "" : new string([.. text.Where(IsAsciiDigit)]);
+
+    /// <summary>
+    /// EXT-5: MRZ against the visually printed fields of the same document. Port of
+    /// <c>validation/mrz.py::cross_check</c>.
+    /// </summary>
+    public static CrossCheckResult CrossCheck(string mrzText, IReadOnlyDictionary<string, string>? ocr,
+        bool? internalZone = null, DateOnly? today = null)
+    {
+        int year = (today ?? DateOnly.FromDateTime(DateTime.Now)).Year;
+        Dictionary<string, string?> fields = Parse(mrzText, internalZone, year);
+        IReadOnlyDictionary<string, string> reading = ocr ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        var checks = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        void Compare(string name, string? mrzValue, string? ocrValue, Func<string, string?> normalize)
+        {
+            if (string.IsNullOrEmpty(mrzValue) || ocrValue is null || PyStrip(ocrValue).Length == 0)
+            {
+                return;
+            }
+            checks[name] = EqualityComparer<string?>.Default.Equals(normalize(mrzValue), normalize(ocrValue))
+                ? Ok
+                : "mismatch";
+        }
+
+        static Func<string, string?> NormDate(string fieldName) =>
+            v => Digits(Dates.CanonicalDate(fieldName, v) ?? v);
+
+        string? zoneNumber = PrintedNumber(fields, internalZone);
+        string pageNumber = Digits(reading.GetValueOrDefault("Licence_number"));
+        if (!string.IsNullOrEmpty(zoneNumber) && pageNumber.Length > 0)
+        {
+            checks["document_number"] = NumbersAgree(zoneNumber, pageNumber) ? Ok : "mismatch";
+        }
+
+        Compare("birth_date", fields.GetValueOrDefault("birth_date"),
+            reading.GetValueOrDefault("Birth_date"), NormDate("Birth_date"));
+        Compare("issue_date", fields.GetValueOrDefault("issue_date"),
+            reading.GetValueOrDefault("Issue_date"), NormDate("Issue_date"));
+        Compare("subdivision_code", fields.GetValueOrDefault("subdivision_code"),
+            reading.GetValueOrDefault("Issue_organisation_code"), Digits);
+        Compare("expiry_date", fields.GetValueOrDefault("expiry_date"),
+            reading.GetValueOrDefault("Expiration_date"), NormDate("Expiration_date"));
+
+        string? sexEn = reading.GetValueOrDefault("Sex_en");
+        string? sexVisual = sexEn is not null && PyStrip(sexEn).Length > 0
+            ? sexEn
+            : reading.GetValueOrDefault("Sex_ru");
+        Compare("sex", fields.GetValueOrDefault("sex"), sexVisual,
+            v => SexTokens.GetValueOrDefault(PyStrip(v).ToUpperInvariant()));
+        Compare("surname", fields.GetValueOrDefault("surname"),
+            reading.GetValueOrDefault("Last_name_en"), v => v.Replace(" ", "").ToUpperInvariant());
+        Compare("given_names", fields.GetValueOrDefault("given_names"),
+            reading.GetValueOrDefault("First_name_en"), v => v.Replace(" ", "").ToUpperInvariant());
+
+        bool? ok = checks.Count > 0 ? checks.Values.All(v => v == Ok) : null;
+        return new CrossCheckResult(ok, checks);
+    }
+
+    /// <summary>
+    /// Both MRZ checks for one document's OCR dictionary; null when it carries no MRZ. Dispatches to
+    /// <see cref="VisaMrz"/> when <see cref="VisaMrz.IsVisaZone"/> is true, and to ICAO TD3 otherwise.
+    /// Port of <c>validation/mrz.py::validate</c>.
+    /// </summary>
+    public static DocumentValidation? Validate(IReadOnlyDictionary<string, string>? ocr, DateOnly? today = null)
+    {
+        if (ocr is null || !ocr.TryGetValue("MRZ", out string? mrzText) || string.IsNullOrEmpty(mrzText))
+        {
+            return null;
+        }
+        if (VisaMrz.IsVisaZone(mrzText))
+        {
+            return new DocumentValidation(
+                VisaMrz.Validate(mrzText, today),
+                VisaMrz.CrossCheck(mrzText, ocr, today));
+        }
+        return new DocumentValidation(
+            Validate(mrzText, today),
+            CrossCheck(mrzText, ocr, null, today));
     }
 }

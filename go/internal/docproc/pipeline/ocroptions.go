@@ -184,6 +184,21 @@ func MakeOcrOptions(docType string) OcrOptions {
 				"Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
 				"Issue_organization_ru", "Issue_organisation_code"},
 		}
+	case strings.HasPrefix(t, "visarus"):
+		// Russian visa stickers (VISARUS_ALL, issue #34; pipeline/options.py::OCROptionsVISARUS).
+		// Visa_number prints Cyrillic office prefixes (e.g. «Д2П000000», «ГНЧ000123») so it
+		// routes to the Cyrillic engine whole, while Licence_number (foreign passport number),
+		// Invitation_number, dot-separated dates and MRZ route to the Latin engine whole (MRZ
+		// is never word-split so the 2x44 fixed layout and check digits remain intact).
+		return OcrOptions{
+			NeededSplit: []string{"Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+				"Citizenship", "Visit_purpose", "Inviting_party"},
+			ExtraDates: []string{"Stay_from", "Stay_to"},
+			EnFields: []string{"Last_name_en", "First_name_en", "Licence_number", "Issue_date",
+				"Birth_date", "Stay_from", "Stay_to", "Invitation_number", "MRZ"},
+			RuFields: []string{"Last_name_ru", "First_name_ru", "Citizenship", "Visa_number",
+				"Sex_ru", "Visit_purpose", "Inviting_party"},
+		}
 	case strings.Contains(t, "birthcert"):
 		// Birth certificates (pipeline/options.py::OCROptionsBIRTHCERT). ONE branch for
 		// both blank generations - BIRTHCERT_1998 and BIRTHCERT_2018 (order 167/2018:

@@ -364,4 +364,80 @@ class DocFormattingTest {
         )
         assertEquals("Проверьте" to "Ошибка контрольных цифр ИНН", DocFormatting.verdictSummary(innMismatch, "Licence_number"))
     }
+
+    @Test
+    fun visarusTitlesFieldLabelsOrderingMonospaceVerdictsAndPresets() {
+        assertEquals("Виза РФ", DocFormatting.docTitle("VISARUS_ALL"))
+        assertEquals("Виза РФ", DocFormatting.docTitle("VISARUS"))
+        assertEquals("Виза РФ", DocFormatting.docTitle("VISARUS_2025"))
+
+        assertEquals("Срок пребывания с", DocFormatting.fieldLabel("Stay_from", "VISARUS_ALL"))
+        assertEquals("Срок пребывания по", DocFormatting.fieldLabel("Stay_to", "VISARUS_ALL"))
+        assertEquals("Гражданство", DocFormatting.fieldLabel("Citizenship", "VISARUS_ALL"))
+        assertEquals("Номер визы", DocFormatting.fieldLabel("Visa_number", "VISARUS_ALL"))
+        assertEquals("Цель визита", DocFormatting.fieldLabel("Visit_purpose", "VISARUS_ALL"))
+        assertEquals("Приглашающая сторона", DocFormatting.fieldLabel("Inviting_party", "VISARUS_ALL"))
+        assertEquals("Номер приглашения", DocFormatting.fieldLabel("Invitation_number", "VISARUS_ALL"))
+        assertEquals("Номер паспорта", DocFormatting.fieldLabel("Licence_number", "VISARUS_ALL"))
+
+        // Monospace checks (positive and negative controls)
+        assertTrue(DocFormatting.isMonospaceField("Visa_number"))
+        assertTrue(DocFormatting.isMonospaceField("Invitation_number"))
+        assertTrue(DocFormatting.isMonospaceField("Stay_from"))
+        assertTrue(DocFormatting.isMonospaceField("Stay_to"))
+        assertTrue(DocFormatting.isMonospaceField("MRZ"))
+        assertFalse(DocFormatting.isMonospaceField("Citizenship"))
+        assertFalse(DocFormatting.isMonospaceField("Visit_purpose"))
+        assertFalse(DocFormatting.isMonospaceField("Inviting_party"))
+
+        // Ordering places visa fields cleanly before MRZ
+        val ordered = DocFormatting.sortFieldKeys(
+            listOf(
+                "MRZ", "Inviting_party", "Visit_purpose", "Stay_to", "Stay_from",
+                "Invitation_number", "Visa_number", "Licence_number", "Citizenship", "Last_name_ru",
+            ),
+        )
+        assertEquals(
+            listOf(
+                "Last_name_ru", "Citizenship", "Licence_number", "Visa_number", "Invitation_number",
+                "Stay_from", "Stay_to", "Visit_purpose", "Inviting_party", "MRZ",
+            ),
+            ordered,
+        )
+
+        // Verdict summaries for VISA-1, VISA-4, VISA-6
+        val visa1 = FieldVerdict(
+            status = FieldChecks.MISMATCH,
+            checks = listOf(FieldCheck("VISA-1", FieldChecks.REFUTING, FieldChecks.MISMATCH)),
+            notes = emptyList(),
+        )
+        assertEquals("Проверьте" to "Ошибка контрольной цифры MRZ визы", DocFormatting.verdictSummary(visa1, "MRZ"))
+
+        val visa4 = FieldVerdict(
+            status = FieldChecks.MISMATCH,
+            checks = listOf(FieldCheck("VISA-4", FieldChecks.CONFIRMING, FieldChecks.MISMATCH, "ZZ0203200")),
+            notes = emptyList(),
+        )
+        assertEquals("Проверьте" to "Не совпало с MRZ (ZZ0203200)", DocFormatting.verdictSummary(visa4, "Visa_number"))
+
+        val visa6 = FieldVerdict(
+            status = FieldChecks.MISMATCH,
+            checks = listOf(FieldCheck("VISA-6", FieldChecks.REFUTING, FieldChecks.MISMATCH)),
+            notes = emptyList(),
+        )
+        assertEquals("Проверьте" to "Дата въезда позже даты выезда", DocFormatting.verdictSummary(visa6, "Stay_to"))
+
+        val presets = DocFormatting.buildCopyPresets(
+            docType = "VISARUS_ALL",
+            fields = mapOf(
+                "Last_name_ru" to "МОХАММАДИ",
+                "First_name_ru" to "ЗАХРА",
+                "Licence_number" to "S73896516",
+                "Visa_number" to "3З0203200",
+            ),
+            normalizedDates = emptyMap(),
+        )
+        assertEquals("Номер паспорта" to "S73896516", presets.first { it.id == "num" }.let { it.label to it.text })
+        assertEquals("Номер визы" to "3З0203200", presets.first { it.id == "visa_num" }.let { it.label to it.text })
+    }
 }

@@ -40,6 +40,14 @@ public object Labels {
         "Signature" to "Signature",
         "Address" to "Registration address",
         "Address_has_handwritten" to "Contains handwriting",
+        // Russian visa & migration card fields (TextFields classes 55..61).
+        "Stay_from" to "Entry from",
+        "Stay_to" to "Stay until",
+        "Citizenship" to "Citizenship",
+        "Visa_number" to "Visa ID",
+        "Visit_purpose" to "Purpose of entry",
+        "Inviting_party" to "Invited by",
+        "Invitation_number" to "Invitation number",
     )
 
     /**
@@ -58,6 +66,7 @@ public object Labels {
      */
     private val MONOSPACE_FIELDS = setOf(
         "Licence_number", "Issue_date", "Expiration_date", "Birth_date", "Issue_organisation_code",
+        "Stay_from", "Stay_to", "Visa_number", "Invitation_number",
     )
 
     private val PASSPORT_ORDER = listOf(
@@ -100,6 +109,14 @@ public object Labels {
         "Issue_organization_ru", "Issue_organisation_code",
     )
 
+    private val VISARUS_ORDER = listOf(
+        "Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+        "Citizenship", "Birth_date", "Sex_ru", "Sex_en",
+        "Licence_number", "Visa_number", "Invitation_number",
+        "Issue_date", "Stay_from", "Stay_to",
+        "Visit_purpose", "Inviting_party", "MRZ",
+    )
+
     private val ADDR_ORDER = listOf("Address", "Address_has_handwritten")
 
     private val FIELD_ORDER = mapOf(
@@ -111,6 +128,7 @@ public object Labels {
         "SNILS" to SNILS_ORDER,
         "INN" to INN_ORDER,
         "INN_EGRN" to INN_ORDER,
+        "VISARUS" to VISARUS_ORDER,
     )
 
     /** The type without its era suffix. Returns the input unchanged when there is none. */

@@ -127,14 +127,14 @@ func TestEndToEndSyntheticRegistrationPage(t *testing.T) {
 	if !st.Current {
 		t.Errorf("Current = false, want true")
 	}
-	if st.CanonicalDate != "21.10.2012" {
-		t.Errorf("CanonicalDate = %q, want 21.10.2012", st.CanonicalDate)
+	if st.CanonicalDate != "16.04.2000" {
+		t.Errorf("CanonicalDate = %q, want 16.04.2000", st.CanonicalDate)
 	}
 	wantFields := map[string]string{
-		"date":        "21 ОКТЯБРЯ 2012",
-		"addr_line":   "ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76",
-		"code":        "786-093",
-		"issuer_line": "ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ",
+		"date":        "16 АПРЕЛЯ 2000",
+		"addr_line":   "ОБЛ. ПРИМЕРСКАЯ\nГ. ПРИМЕРСК, Р-Н\nЗАРЕЧНЫЙ\nУЛ. ПОЛЕВАЯ, Д. 19,\nКОРП. 6, КВ. 94",
+		"code":        "999-321",
+		"issuer_line": "ОМВД РОССИИ\nПО Г. ПРИМЕРСКУ",
 	}
 	for k, want := range wantFields {
 		if gotVal := st.Fields[k]; gotVal != want {

@@ -207,6 +207,24 @@ public sealed record OcrOptions
                     "Issue_organization_ru", "Issue_organisation_code"],
             };
         }
+        if (t.StartsWith("visarus", StringComparison.Ordinal))
+        {
+            // Russian visa stickers (VISARUS_ALL, issue #34; pipeline/options.py::OCROptionsVISARUS).
+            // Visa_number prints Cyrillic office prefixes (e.g. «Д2П000000», «ГНЧ000123») so it
+            // routes to the Cyrillic engine whole, while Licence_number (foreign passport number),
+            // Invitation_number, dot-separated dates and MRZ route to the Latin engine whole (MRZ
+            // is never word-split so the 2x44 fixed layout and check digits remain intact).
+            return new OcrOptions
+            {
+                NeededSplit = ["Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+                    "Citizenship", "Visit_purpose", "Inviting_party"],
+                ExtraDates = ["Stay_from", "Stay_to"],
+                EnFields = ["Last_name_en", "First_name_en", "Licence_number", "Issue_date",
+                    "Birth_date", "Stay_from", "Stay_to", "Invitation_number", "MRZ"],
+                RuFields = ["Last_name_ru", "First_name_ru", "Citizenship", "Visa_number",
+                    "Sex_ru", "Visit_purpose", "Inviting_party"],
+            };
+        }
         if (t.Contains("birthcert", StringComparison.Ordinal))
         {
             // Birth certificates (pipeline/options.py::OCROptionsBIRTHCERT). ONE branch for both blank

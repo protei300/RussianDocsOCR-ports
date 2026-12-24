@@ -226,6 +226,7 @@ func mrzDate(raw []rune, future bool, refYear int) string {
 // MrzFields are the values the zone carries. A missing or malformed part is "" (None in the
 // reference).
 type MrzFields struct {
+	DocumentType        string
 	Surname, GivenNames string
 	DocumentNumber      string
 	BirthDate           string
@@ -238,19 +239,25 @@ type MrzFields struct {
 	SubdivisionCode string
 }
 
+const mrzInternalType = "PN"
+
 // ParseMrz is parse_mrz(text, internal=...). `internal` says whether this is an internal
 // passport's zone; the caller passes the classifier's answer because the zone's own two type
-// characters can be misread like any other. (The reference's `None` - take it from the zone's
-// own type characters - is not ported: fields.py never asks for it.)
+// characters can be misread like any other.
 func ParseMrz(text string, internal bool) MrzFields {
-	return parseMrzAt(text, internal, dateOf(clock()))
+	return parseMrzAt(text, &internal, dateOf(clock()))
 }
 
-func parseMrzAt(text string, internal bool, today calDate) MrzFields {
+func parseMrzAt(text string, internal *bool, today calDate) MrzFields {
 	var f MrzFields
 	lines := mrzSplitLines(text)
 	if len(lines) > 0 {
 		rs := lines[0]
+		if len(rs) >= 2 {
+			f.DocumentType = strings.ReplaceAll(string(rs[0:2]), "<", "")
+		} else {
+			f.DocumentType = strings.ReplaceAll(string(rs), "<", "")
+		}
 		names := ""
 		if len(rs) > 5 {
 			names = string(rs[5:])
@@ -270,7 +277,11 @@ func parseMrzAt(text string, internal bool, today calDate) MrzFields {
 		}
 		f.ExpiryDate = mrzDate(line2[21:27], true, today.y)
 		f.PersonalNumber = strings.ReplaceAll(string(line2[28:42]), "<", "")
-		if internal {
+		isInternal := f.DocumentType == mrzInternalType
+		if internal != nil {
+			isInternal = *internal
+		}
+		if isInternal {
 			optional := line2[28:42]
 			// FMS order No. 279 (2011-06-30), table 2, positions 29-42: the LAST digit of
 			// the series, the issue date as YYMMDD, the issuing subdivision's code as six
@@ -318,4 +329,121 @@ func NumbersAgree(zoneNumber, pageDigits string) bool {
 		return strings.HasSuffix(pageDigits, zoneNumber)
 	}
 	return zoneNumber == pageDigits
+}
+
+// CrossCheckResult is the outcome of CrossCheckMrz or CrossCheckVisa (mrz.py::cross_check,
+// visa_mrz.py::cross_check_visa). OK is nil when no fields were present on both sides.
+type CrossCheckResult struct {
+	OK     *bool
+	Checks map[string]string
+}
+
+// CrossCheckMrz is EXT-5 (mrz.py::cross_check): MRZ against the visually printed fields.
+// If internal is nil, the layout is inferred from the zone's document type ("PN").
+func CrossCheckMrz(mrzText string, ocr map[string]string, internal *bool, today time.Time) CrossCheckResult {
+	if today.IsZero() {
+		today = clock()
+	}
+	fields := parseMrzAt(mrzText, internal, dateOf(today))
+	isInternal := fields.DocumentType == mrzInternalType
+	if internal != nil {
+		isInternal = *internal
+	}
+	checks := map[string]string{}
+
+	compare := func(name, mrzVal, ocrVal string, norm func(string) string) {
+		if mrzVal == "" || pyStrip(ocrVal) == "" {
+			return
+		}
+		if norm(mrzVal) == norm(ocrVal) {
+			checks[name] = "ok"
+		} else {
+			checks[name] = "mismatch"
+		}
+	}
+	normDate := func(fieldName string) func(string) string {
+		return func(v string) string {
+			if c := CanonicalDate(fieldName, v); c != "" {
+				return digitsOf(c)
+			}
+			return digitsOf(v)
+		}
+	}
+
+	zoneNumber := PrintedNumber(fields, isInternal)
+	pageNumber := digitsOf(ocr["Licence_number"])
+	if zoneNumber != "" && pageNumber != "" {
+		if NumbersAgree(zoneNumber, pageNumber) {
+			checks["document_number"] = "ok"
+		} else {
+			checks["document_number"] = "mismatch"
+		}
+	}
+	compare("birth_date", fields.BirthDate, ocr["Birth_date"], normDate("Birth_date"))
+	compare("issue_date", fields.IssueDate, ocr["Issue_date"], normDate("Issue_date"))
+	compare("subdivision_code", fields.SubdivisionCode, ocr["Issue_organisation_code"], digitsOf)
+	compare("expiry_date", fields.ExpiryDate, ocr["Expiration_date"], normDate("Expiration_date"))
+	sexVisual := ocr["Sex_ru"]
+	if pyStrip(ocr["Sex_en"]) != "" {
+		sexVisual = ocr["Sex_en"]
+	}
+	compare("sex", fields.Sex, sexVisual, func(v string) string {
+		return zoneSex[strings.ToUpper(pyStrip(v))]
+	})
+	normName := func(v string) string {
+		return strings.ToUpper(strings.ReplaceAll(v, " ", ""))
+	}
+	compare("surname", fields.Surname, ocr["Last_name_en"], normName)
+	compare("given_names", fields.GivenNames, ocr["First_name_en"], normName)
+
+	var okPtr *bool
+	if len(checks) > 0 {
+		allOK := true
+		for _, v := range checks {
+			if v != "ok" {
+				allOK = false
+				break
+			}
+		}
+		okPtr = &allOK
+	}
+	return CrossCheckResult{OK: okPtr, Checks: checks}
+}
+
+// MrzValidation is the result of ValidateMrzOcr (mrz.py::validate): both checksum and
+// visual cross-check, dispatched to the Russian visa layout when IsVisaZone holds.
+// When ocr carries no MRZ, MrzChecksum, VisaChecksum and MrzVsVisual are all nil.
+type MrzValidation struct {
+	IsVisa       bool
+	MrzChecksum  *MrzDigits
+	VisaChecksum *VisaMrzResult
+	MrzVsVisual  *CrossCheckResult
+}
+
+// ValidateMrzOcr is mrz.py::validate: runs both MRZ checks for one document's OCR dict.
+// Returns an empty MrzValidation when ocr carries no MRZ.
+func ValidateMrzOcr(ocr map[string]string, today time.Time) MrzValidation {
+	if ocr == nil {
+		return MrzValidation{}
+	}
+	mrzText := ocr["MRZ"]
+	if mrzText == "" {
+		return MrzValidation{}
+	}
+	if IsVisaZone(mrzText) {
+		vc := ValidateVisaMrz(mrzText, today)
+		cc := CrossCheckVisa(mrzText, ocr, today)
+		return MrzValidation{
+			IsVisa:       true,
+			VisaChecksum: &vc,
+			MrzVsVisual:  &cc,
+		}
+	}
+	mc := ValidateMrz(mrzText)
+	cc := CrossCheckMrz(mrzText, ocr, nil, today)
+	return MrzValidation{
+		IsVisa:      false,
+		MrzChecksum: &mc,
+		MrzVsVisual: &cc,
+	}
 }

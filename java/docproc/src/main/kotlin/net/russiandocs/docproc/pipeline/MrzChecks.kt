@@ -2,6 +2,7 @@ package net.russiandocs.docproc.pipeline
 
 import java.time.DateTimeException
 import java.time.LocalDate
+import java.util.Locale
 
 /**
  * ICAO 9303 check digits and the fields a machine-readable zone carries — the part of `validation/mrz.py`
@@ -13,11 +14,30 @@ import java.time.LocalDate
  */
 public object MrzChecks {
 
-    private const val FILLER = '<'
-    private const val LINE_LEN = 44
+    internal const val FILLER = '<'
+    internal const val LINE_LEN = 44
 
     /** Document type of the internal passport's zone ("Passport National"). */
     public const val INTERNAL_TYPE: String = "PN"
+
+    /**
+     * Cyrillic -> zone characters of the internal passport's top MRZ line, FMS order No. 279 (2011-06-30),
+     * the "modernised clear" table: letters with no Latin counterpart become digits. The Russian visa writes
+     * its names the same way ([VisaMrz]).
+     */
+    public val ZONE_LETTERS: Map<Char, Char> = mapOf(
+        'А' to 'A', 'Б' to 'B', 'В' to 'V', 'Г' to 'G', 'Д' to 'D', 'Е' to 'E', 'Ё' to '2',
+        'Ж' to 'J', 'З' to 'Z', 'И' to 'I', 'Й' to 'Q', 'К' to 'K', 'Л' to 'L', 'М' to 'M',
+        'Н' to 'N', 'О' to 'O', 'П' to 'P', 'Р' to 'R', 'С' to 'S', 'Т' to 'T', 'У' to 'U',
+        'Ф' to 'F', 'Х' to 'H', 'Ц' to 'C', 'Ч' to '3', 'Ш' to '4', 'Щ' to 'W', 'Ъ' to 'X',
+        'Ы' to 'Y', 'Ь' to '9', 'Э' to '6', 'Ю' to '7', 'Я' to '8',
+    )
+
+    /** Sex as printed -> the zone's letter. Exact normalized tokens so arbitrary words cannot pass. */
+    public val SEX_TOKENS: Map<String, String> = mapOf(
+        "М" to "M", "Ж" to "F", "M" to "M", "F" to "F",
+        "МУЖ" to "M", "МУЖ." to "M", "ЖЕН" to "F", "ЖЕН." to "F",
+    )
 
     /** TD3 line-2 layout: (name, payload start, payload end, check-digit position). */
     private class Line2Field(val name: String, val start: Int, val end: Int, val digitPos: Int)
@@ -249,5 +269,91 @@ public object MrzChecks {
             return pageDigits.endsWith(zoneNumber)
         }
         return zoneNumber == pageDigits
+    }
+
+    /** Verdict of [crossCheck] / [VisaMrz.crossCheckVisa]. */
+    public data class CrossCheck(
+        val ok: Boolean?,
+        val checks: Map<String, String>,
+    )
+
+    /** Combined MRZ checksum + visual cross-check result returned by [validate]. */
+    public sealed class ValidateResult {
+        public data class Icao(
+            val mrzChecksum: Validation,
+            val fields: Parsed?,
+            val mrzVsVisual: CrossCheck,
+        ) : ValidateResult()
+
+        public data class Visa(
+            val mrzChecksum: VisaMrzValidation,
+            val mrzVsVisual: CrossCheck,
+        ) : ValidateResult()
+    }
+
+    private fun digitsOnly(text: String?): String = (text ?: "").filter { it in '0'..'9' }
+
+    /** EXT-5: MRZ against the visually printed fields of the same document. */
+    public fun crossCheck(
+        mrzText: String?,
+        ocr: Map<String, String>?,
+        internal: Boolean? = null,
+        today: LocalDate = LocalDate.now(),
+    ): CrossCheck {
+        val fields = parseMrz(mrzText, internal, today)
+        val map = ocr ?: emptyMap()
+        val checks = LinkedHashMap<String, String>()
+
+        fun compare(name: String, mrzValue: String?, ocrValue: String?, normalize: (String) -> String?) {
+            if (mrzValue.isNullOrEmpty() || ocrValue.isNullOrBlank()) {
+                return
+            }
+            checks[name] = if (normalize(mrzValue) == normalize(ocrValue)) "ok" else "mismatch"
+        }
+
+        fun normDate(fieldName: String): (String) -> String = { v ->
+            digitsOnly(Dates.canonicalDate(fieldName, v) ?: v)
+        }
+
+        val zoneNumber = printedNumber(fields, internal)
+        val pageNumber = digitsOnly(map["Licence_number"])
+        if (!zoneNumber.isNullOrEmpty() && pageNumber.isNotEmpty()) {
+            checks["document_number"] = if (numbersAgree(zoneNumber, pageNumber)) "ok" else "mismatch"
+        }
+        compare("birth_date", fields.birthDate, map["Birth_date"], normDate("Birth_date"))
+        compare("issue_date", fields.issueDate, map["Issue_date"], normDate("Issue_date"))
+        compare("subdivision_code", fields.subdivisionCode, map["Issue_organisation_code"], ::digitsOnly)
+        compare("expiry_date", fields.expiryDate, map["Expiration_date"], normDate("Expiration_date"))
+        val sexVisual = map["Sex_en"]?.takeIf { it.isNotBlank() } ?: map["Sex_ru"]
+        compare("sex", fields.sex, sexVisual) { SEX_TOKENS[it.trim().uppercase(Locale.ROOT)] }
+        compare("surname", fields.surname, map["Last_name_en"]) { it.replace(" ", "").uppercase(Locale.ROOT) }
+        compare("given_names", fields.givenNames, map["First_name_en"]) { it.replace(" ", "").uppercase(Locale.ROOT) }
+
+        val ok = if (checks.isNotEmpty()) checks.values.all { it == "ok" } else null
+        return CrossCheck(ok, checks)
+    }
+
+    /**
+     * Both MRZ checks for one document's OCR dict; null when it carries no MRZ.
+     * Dispatches to [VisaMrz] when [VisaMrz.isVisaZone] is true, matching `validation/mrz.py::validate`.
+     */
+    public fun validate(ocr: Map<String, String>?, today: LocalDate = LocalDate.now()): ValidateResult? {
+        val mrzText = ocr?.get("MRZ")
+        if (mrzText.isNullOrEmpty()) {
+            return null
+        }
+        if (VisaMrz.isVisaZone(mrzText)) {
+            return ValidateResult.Visa(
+                mrzChecksum = VisaMrz.validateVisaMrz(mrzText, today),
+                mrzVsVisual = VisaMrz.crossCheckVisa(mrzText, ocr, today),
+            )
+        }
+        val checksum = validateMrz(mrzText)
+        val parsed = if (checksum.error == null) parseMrz(mrzText, today = today) else null
+        return ValidateResult.Icao(
+            mrzChecksum = checksum,
+            fields = parsed,
+            mrzVsVisual = crossCheck(mrzText, ocr, today = today),
+        )
     }
 }

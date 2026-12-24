@@ -107,10 +107,10 @@ public sealed class StampReaderTests
         ReadStampEntry st = got.Stamps[0];
         Assert.That(st.Kind, Is.EqualTo("registered"));
         Assert.That(st.Current, Is.True);
-        Assert.That(st.CanonicalDate, Is.EqualTo("21.10.2012"));
-        Assert.That(st.Fields["date"], Is.EqualTo("21 ОКТЯБРЯ 2012"));
-        Assert.That(st.Fields["addr_line"], Is.EqualTo("ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76"));
-        Assert.That(st.Fields["code"], Is.EqualTo("786-093"));
-        Assert.That(st.Fields["issuer_line"], Is.EqualTo("ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ"));
+        Assert.That(st.CanonicalDate, Is.EqualTo("16.04.2000"));
+        Assert.That(st.Fields["date"], Is.EqualTo("16 АПРЕЛЯ 2000"));
+        Assert.That(st.Fields["addr_line"], Is.EqualTo("ОБЛ. ПРИМЕРСКАЯ\nГ. ПРИМЕРСК, Р-Н\nЗАРЕЧНЫЙ\nУЛ. ПОЛЕВАЯ, Д. 19,\nКОРП. 6, КВ. 94"));
+        Assert.That(st.Fields["code"], Is.EqualTo("999-321"));
+        Assert.That(st.Fields["issuer_line"], Is.EqualTo("ОМВД РОССИИ\nПО Г. ПРИМЕРСКУ"));
     }
 }

@@ -329,3 +329,95 @@ func TestAHandwrittenLineHasNoText(t *testing.T) {
 		t.Errorf("p_handwritten %v", back["p_handwritten"])
 	}
 }
+
+func TestVisarusLabelsScriptAndOrder(t *testing.T) {
+	if got := BaseDocType("VISARUS_ALL"); got != "VISARUS" {
+		t.Errorf("BaseDocType(VISARUS_ALL) = %q, want VISARUS", got)
+	}
+	if era := DocTypeEra("VISARUS_ALL"); era == nil || *era != "ALL" {
+		t.Errorf("DocTypeEra(VISARUS_ALL) = %v, want ALL", era)
+	}
+
+	wantLabels := map[string]string{
+		"Stay_from":         "Entry from",
+		"Stay_to":           "Stay until",
+		"Citizenship":       "Citizenship",
+		"Visa_number":       "Visa ID",
+		"Visit_purpose":     "Purpose of entry",
+		"Inviting_party":    "Invited by",
+		"Invitation_number": "Invitation number",
+		"MRZ":               "MRZ",
+	}
+	for field, want := range wantLabels {
+		if got := FieldDisplay(field); got != want {
+			t.Errorf("FieldDisplay(%q) = %q, want %q", field, got, want)
+		}
+	}
+
+	wantScripts := map[string]string{
+		"Stay_from":         "num",
+		"Stay_to":           "num",
+		"Visa_number":       "num",
+		"Invitation_number": "num",
+		"Citizenship":       "ru",
+		"Visit_purpose":     "ru",
+		"Inviting_party":    "ru",
+		"MRZ":               "ru",
+		"Last_name_en":      "en",
+	}
+	for field, want := range wantScripts {
+		if got := FieldScript(field); got != want {
+			t.Errorf("FieldScript(%q) = %q, want %q", field, got, want)
+		}
+	}
+
+	ordered := OrderFields("VISARUS_ALL", []string{
+		"MRZ", "Stay_to", "Visa_number", "Last_name_ru", "Stay_from", "Licence_number",
+	})
+	wantOrder := []string{
+		"Last_name_ru", "Licence_number", "Visa_number", "Stay_from", "Stay_to", "MRZ",
+	}
+	if len(ordered) != len(wantOrder) {
+		t.Fatalf("OrderFields len = %d, want %d (%v)", len(ordered), len(wantOrder), ordered)
+	}
+	for i := range wantOrder {
+		if ordered[i] != wantOrder[i] {
+			t.Fatalf("OrderFields = %v, want %v", ordered, wantOrder)
+		}
+	}
+
+	ocr := map[string]string{
+		"MRZ":               "VMOHAMMADI<<ZAHRA<<<<<<<<<<<<<<<<<<<<<<<<<<1\nS73896516<<<3UT03103979F7724692470ZZ02032001",
+		"Inviting_party":    "ООО РОСЭКСПОРТ",
+		"Visit_purpose":     "ДЕЛОВАЯ",
+		"Stay_to":           "11.06.25",
+		"Stay_from":         "12.05.25",
+		"Issue_date":        "28.04.25",
+		"Invitation_number": "772469247",
+		"Visa_number":       "3З0203200",
+		"Licence_number":    "S73896516",
+		"Sex_ru":            "Ж",
+		"Birth_date":        "31.03.1997",
+		"Citizenship":       "ИРАН",
+		"First_name_en":     "ZAHRA",
+		"Last_name_en":      "MOHAMMADI",
+		"First_name_ru":     "ЗАХРА",
+		"Last_name_ru":      "МОХАММАДИ",
+	}
+	fields := buildFields("VISARUS_ALL", ocr, nil, map[string]string{"Birth_date": "31.03.1997"})
+	wantFull := []string{
+		"Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+		"Citizenship", "Birth_date", "Sex_ru",
+		"Licence_number", "Visa_number", "Invitation_number",
+		"Issue_date", "Stay_from", "Stay_to",
+		"Visit_purpose", "Inviting_party", "MRZ",
+	}
+	if len(fields) != len(wantFull) {
+		t.Fatalf("buildFields len = %d, want %d", len(fields), len(wantFull))
+	}
+	for i, w := range wantFull {
+		if fields[i].Name != w {
+			t.Fatalf("fields[%d].Name = %q, want %q", i, fields[i].Name, w)
+		}
+	}
+}

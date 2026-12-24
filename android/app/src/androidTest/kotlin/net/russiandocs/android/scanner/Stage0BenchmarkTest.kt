@@ -395,10 +395,10 @@ class Stage0BenchmarkTest {
                 Log.i(TAG, "STAMP_OCR_V4 fields: ${st.fields} (kind=${st.kind}, conf=${st.confidence}, current=${st.current}, date=${st.canonicalDate})")
                 assertEquals("registered", st.kind)
                 assertTrue(st.current)
-                assertEquals("21 ОКТЯБРЯ 2012", st.fields["date"])
-                assertEquals("786-093", st.fields["code"])
-                assertEquals("ОВМ ОМВД РОССИИ\nПО ПРИВОКЗАЛЬНОМУ РАЙОНУ", st.fields["issuer_line"])
-                assertEquals("ОБЛ. ПСКОВСКАЯ\nГ. ПСКОВ\nА: УЛ. РЕЧНАЯ\nД. 16 К.1, КВ. 76", st.fields["addr_line"])
+                assertEquals("16 АПРЕЛЯ 2000", st.fields["date"])
+                assertEquals("999-321", st.fields["code"])
+                assertEquals("ОМВД РОССИИ\nПО Г. ПРИМЕРСКУ", st.fields["issuer_line"])
+                assertEquals("ОБЛ. ПРИМЕРСКАЯ\nГ. ПРИМЕРСК, Р-Н\nЗАРЕЧНЫЙ\nУЛ. ПОЛЕВАЯ, Д. 19,\nКОРП. 6, КВ. 94", st.fields["addr_line"])
             }
         }
     }

@@ -448,7 +448,7 @@ fun ScanHomeScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Паспорт · Прописка · Загран · СТС · ВУ · СНИЛС · ИНН",
+                        text = "Паспорт · Прописка · Загран · СТС · ВУ · СНИЛС · ИНН · Виза РФ",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
@@ -938,7 +938,7 @@ fun ResultScreen(
                     verdictStatus = verdict?.status,
                     verdictBadge = verdictInfo?.first,
                     verdictHint = verdictInfo?.second,
-                    isMonospace = key == "MRZ" || key == "VIN" || key == "Licence_number" || key == "Issue_organisation_code" || key == "Reg_organisation_code",
+                    isMonospace = DocFormatting.isMonospaceField(key),
                     isMrzBlock = key == "MRZ",
                     dark = dark,
                     onCopy = { onCopyText(label, value) },

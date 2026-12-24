@@ -41,6 +41,14 @@ public static class Labels
         ["Signature"] = "Signature",
         ["Address"] = "Registration address",
         ["Address_has_handwritten"] = "Contains handwriting",
+        // Russian visa & migration card fields (TextFields classes 55..61).
+        ["Stay_from"] = "Entry from",
+        ["Stay_to"] = "Stay until",
+        ["Citizenship"] = "Citizenship",
+        ["Visa_number"] = "Visa ID",
+        ["Visit_purpose"] = "Purpose of entry",
+        ["Inviting_party"] = "Invited by",
+        ["Invitation_number"] = "Invitation number",
     };
 
     /// <summary>
@@ -65,6 +73,7 @@ public static class Labels
     private static readonly HashSet<string> MonospaceFields = new(StringComparer.Ordinal)
     {
         "Licence_number", "Issue_date", "Expiration_date", "Birth_date", "Issue_organisation_code",
+        "Stay_from", "Stay_to", "Visa_number", "Invitation_number",
     };
 
     private static readonly string[] PassportOrder =
@@ -112,6 +121,15 @@ public static class Labels
         "Issue_organization_ru", "Issue_organisation_code",
     ];
 
+    private static readonly string[] VisarusOrder =
+    [
+        "Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+        "Citizenship", "Birth_date", "Sex_ru", "Sex_en",
+        "Licence_number", "Visa_number", "Invitation_number",
+        "Issue_date", "Stay_from", "Stay_to",
+        "Visit_purpose", "Inviting_party", "MRZ",
+    ];
+
     private static readonly string[] AddrOrder = ["Address", "Address_has_handwritten"];
 
     private static readonly Dictionary<string, string[]> FieldOrder = new(StringComparer.Ordinal)
@@ -124,6 +142,7 @@ public static class Labels
         ["SNILS"] = SnilsOrder,
         ["INN"] = InnOrder,
         ["INN_EGRN"] = InnOrder,
+        ["VISARUS"] = VisarusOrder,
     };
 
     /// <summary>The type without its era suffix. Returns the input unchanged when there is none.</summary>

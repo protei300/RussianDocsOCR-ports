@@ -41,6 +41,14 @@ var fieldLabels = map[string]string{
 	// Synthetic keys produced by the address branch, not TextFields classes.
 	"Address":                 "Registration address",
 	"Address_has_handwritten": "Contains handwriting",
+	// Russian visa & migration card fields (TextFields classes 55..61).
+	"Stay_from":         "Entry from",
+	"Stay_to":           "Stay until",
+	"Citizenship":       "Citizenship",
+	"Visa_number":       "Visa ID",
+	"Visit_purpose":     "Purpose of entry",
+	"Inviting_party":    "Invited by",
+	"Invitation_number": "Invitation number",
 }
 
 // nonTextLabels are detected but never OCR'd.
@@ -61,6 +69,10 @@ var monospaceFields = map[string]bool{
 	"Expiration_date":         true,
 	"Birth_date":              true,
 	"Issue_organisation_code": true,
+	"Stay_from":               true,
+	"Stay_to":                 true,
+	"Visa_number":             true,
+	"Invitation_number":       true,
 }
 
 // Reading order, per base document type.
@@ -105,6 +117,13 @@ var (
 		"Licence_number", "Issue_date",
 		"Issue_organization_ru", "Issue_organisation_code",
 	}
+	visarusOrder = []string{
+		"Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+		"Citizenship", "Birth_date", "Sex_ru", "Sex_en",
+		"Licence_number", "Visa_number", "Invitation_number",
+		"Issue_date", "Stay_from", "Stay_to",
+		"Visit_purpose", "Inviting_party", "MRZ",
+	}
 	addrOrder = []string{"Address", "Address_has_handwritten"}
 )
 
@@ -119,6 +138,7 @@ var fieldOrder = map[string][]string{
 	"SNILS":           snilsOrder,
 	"INN":             innOrder,
 	"INN_EGRN":        innOrder,
+	"VISARUS":         visarusOrder,
 }
 
 // BaseDocType strips the era suffix: "INTPASSPORT_2011" -> "INTPASSPORT".

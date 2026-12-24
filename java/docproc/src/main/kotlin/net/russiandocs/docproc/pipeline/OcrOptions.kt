@@ -161,6 +161,9 @@ public data class OcrOptions(
             if (t.startsWith("inn")) {
                 return INN
             }
+            if (t.startsWith("visarus")) {
+                return VISARUS
+            }
             if (t.contains("birthcert")) {
                 // Birth certificates (`pipeline/options.py::OCROptionsBIRTHCERT`). ONE branch for both
                 // blank generations — BIRTHCERT_1998 and BIRTHCERT_2018 (order 167/2018: worded
@@ -214,6 +217,32 @@ public data class OcrOptions(
             ruFields = listOf("Last_name_ru", "First_name_ru", "Middle_name_ru", "Sex_ru",
                 "Birth_date", "Birth_place_ru", "Licence_number", "Issue_date",
                 "Issue_organization_ru", "Issue_organisation_code"),
+        )
+
+        /**
+         * OCR options for Russian visa stickers (`VISARUS_ALL`, issue #34). Port of `OCROptionsVISARUS`.
+         *
+         * Extends the main TextFields detector vocabulary (classes 55..61: `Stay_from`, `Stay_to`,
+         * `Citizenship`, `Visa_number`, `Visit_purpose`, `Inviting_party`, `Invitation_number`).
+         * `Visa_number` prints Cyrillic office prefixes (e.g. «Д2П000000», «ГНЧ000123») so it routes to
+         * the Cyrillic engine whole, while `Licence_number` (foreign passport number), `Invitation_number`,
+         * dot-separated dates and `MRZ` route to the Latin engine whole (`MRZ` is never word-split so the
+         * 2x44 fixed layout and check digits remain intact).
+         */
+        private val VISARUS = OcrOptions(
+            neededSplit = listOf(
+                "Last_name_ru", "First_name_ru", "Last_name_en", "First_name_en",
+                "Citizenship", "Visit_purpose", "Inviting_party",
+            ),
+            extraDates = listOf("Stay_from", "Stay_to"),
+            enFields = listOf(
+                "Last_name_en", "First_name_en", "Licence_number", "Issue_date",
+                "Birth_date", "Stay_from", "Stay_to", "Invitation_number", "MRZ",
+            ),
+            ruFields = listOf(
+                "Last_name_ru", "First_name_ru", "Citizenship", "Visa_number",
+                "Sex_ru", "Visit_purpose", "Inviting_party",
+            ),
         )
 
         /**

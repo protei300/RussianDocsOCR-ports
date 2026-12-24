@@ -55,28 +55,9 @@ public static class FieldChecks
 
     private const string Ok = "ok";
 
-    /// <summary>
-    /// Cyrillic to zone characters of the internal passport's top MRZ line, FMS order No. 279
-    /// (2011-06-30), the "modernised clear" table: letters with no Latin counterpart become digits.
-    /// </summary>
-    private static readonly Dictionary<char, char> ZoneLetters = new()
-    {
-        ['А'] = 'A', ['Б'] = 'B', ['В'] = 'V', ['Г'] = 'G', ['Д'] = 'D', ['Е'] = 'E', ['Ё'] = '2',
-        ['Ж'] = 'J', ['З'] = 'Z', ['И'] = 'I', ['Й'] = 'Q', ['К'] = 'K', ['Л'] = 'L', ['М'] = 'M',
-        ['Н'] = 'N', ['О'] = 'O', ['П'] = 'P', ['Р'] = 'R', ['С'] = 'S', ['Т'] = 'T', ['У'] = 'U',
-        ['Ф'] = 'F', ['Х'] = 'H', ['Ц'] = 'C', ['Ч'] = '3', ['Ш'] = '4', ['Щ'] = 'W', ['Ъ'] = 'X',
-        ['Ы'] = 'Y', ['Ь'] = '9', ['Э'] = '6', ['Ю'] = '7', ['Я'] = '8',
-    };
+    private static IReadOnlyDictionary<char, char> ZoneLetters => MrzChecks.ZoneLetters;
 
-    /// <summary>
-    /// Sex as printed to the zone's letter. Matched on the whole normalized token so arbitrary words
-    /// starting with «М» or «Ж» cannot pass MRZ-7.
-    /// </summary>
-    private static readonly Dictionary<string, string> Sex = new(StringComparer.Ordinal)
-    {
-        ["М"] = "M", ["Ж"] = "F", ["M"] = "M", ["F"] = "F",
-        ["МУЖ"] = "M", ["МУЖ."] = "M", ["ЖЕН"] = "F", ["ЖЕН."] = "F",
-    };
+    private static IReadOnlyDictionary<string, string> Sex => MrzChecks.SexTokens;
 
     /// <summary>
     /// Years between the issue date and the expiry date. Driving licences: 10. External passports: 10 for
@@ -152,10 +133,20 @@ public static class FieldChecks
         ["EXTPASSPORT"] = [.. Latin],
     };
 
+    /// <summary>Page field of the Russian visa to the check that compares it with the zone.</summary>
+    private static readonly Dictionary<string, string> VisaChecks = new(StringComparer.Ordinal)
+    {
+        ["Licence_number"] = "VISA-2",
+        ["Birth_date"] = "VISA-3",
+        ["Visa_number"] = "VISA-4",
+        ["Sex_en"] = "VISA-5",
+        ["Sex_ru"] = "VISA-5",
+    };
+
     /// <summary>
     /// The document family the checks are defined for, or null. Order matters as in
     /// <c>OcrOptions.For</c>: the registration page and the licence back side contain the names of the
-    /// families they are not. Everything outside the four families gets <c>unchecked</c> throughout.
+    /// families they are not. Everything outside the measured families gets <c>unchecked</c> throughout.
     /// </summary>
     public static string? Family(string? docType)
     {
@@ -165,7 +156,7 @@ public static class FieldChecks
         {
             return null;
         }
-        foreach (string name in new[] { "INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN" })
+        foreach (string name in new[] { "INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN", "VISARUS" })
         {
             if (label.StartsWith(name, StringComparison.Ordinal))
             {
@@ -196,6 +187,10 @@ public static class FieldChecks
         if (fam is "INTPASSPORT" or "EXTPASSPORT")
         {
             CheckMrz(v, fam, now);
+        }
+        if (fam == "VISARUS")
+        {
+            CheckVisa(v, now);
         }
         if (fam == "SNILS")
         {
@@ -260,6 +255,8 @@ public static class FieldChecks
         private readonly IReadOnlyDictionary<string, string> _ocr;
         private readonly Dictionary<string, (List<FieldCheck> Checks, List<FieldNote> Notes)> _entries =
             new(StringComparer.Ordinal);
+
+        public IReadOnlyDictionary<string, string> Ocr => _ocr;
 
         public Verdicts(IReadOnlyDictionary<string, string> ocr)
         {
@@ -381,10 +378,10 @@ public static class FieldChecks
 
     // ---- dates -----------------------------------------------------------------------------------
 
-    /// <summary>GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3.</summary>
+    /// <summary>GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3, VISA-6.</summary>
     private static void CheckDates(Verdicts v, string fam, DateOnly today)
     {
-        string[] fields = fam == "MIGRATIONCARD" ? MigrationDateFields : DateFields;
+        string[] fields = fam is "MIGRATIONCARD" or "VISARUS" ? MigrationDateFields : DateFields;
         var dates = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
         foreach (string name in fields)
         {
@@ -393,7 +390,7 @@ public static class FieldChecks
             {
                 continue;
             }
-            DateOnly? parsed = AsDate(name, text);
+            DateOnly? parsed = AsDate(name, fam == "VISARUS" ? VisaMrz.VisaDate(name, text) : text);
             // GEN-1: every reference date in samples/ converts (309 of 309), so a reading that does not
             // is not a date.
             v.Add(name, "GEN-1", Refuting, parsed is not null);
@@ -403,7 +400,7 @@ public static class FieldChecks
             }
         }
 
-        if (fam == "MIGRATIONCARD")
+        if (fam is "MIGRATIONCARD" or "VISARUS")
         {
             DateOnly? migBirth = dates.TryGetValue("Birth_date", out DateOnly mb) ? mb : null;
             DateOnly? stayFrom = dates.TryGetValue("Stay_from", out DateOnly sf) ? sf : null;
@@ -418,7 +415,8 @@ public static class FieldChecks
             }
             if (stayFrom is not null && stayTo is not null)
             {
-                v.Add(["Stay_from", "Stay_to"], "MIG-3", Refuting, stayFrom.Value <= stayTo.Value);
+                v.Add(["Stay_from", "Stay_to"], fam == "MIGRATIONCARD" ? "MIG-3" : "VISA-6",
+                    Refuting, stayFrom.Value <= stayTo.Value);
             }
             return;
         }
@@ -654,6 +652,32 @@ public static class FieldChecks
         if (agreed.Count > 0 && agreed.All(a => a))
         {
             v.Add("MRZ", "MRZ-8", Confirming, true);
+        }
+    }
+
+    /// <summary>VISA-1 .. VISA-5 (docs/validation-checks.md, section VISARUS).</summary>
+    private static void CheckVisa(Verdicts v, DateOnly today)
+    {
+        string? mrzText = v.Value("MRZ");
+        if (mrzText is null)
+        {
+            return;
+        }
+        MrzChecks.Validation checkedZone = VisaMrz.Validate(mrzText, today);
+        // The nationality and the sex have no digit, so for the zone as a whole the digits can refute
+        // but not confirm - as MRZ-1 for the passports.
+        v.Add("MRZ", "VISA-1", Refuting, checkedZone.Ok);
+        IReadOnlyDictionary<string, string> digitsOk = checkedZone.Checks;
+        IReadOnlyDictionary<string, string?> fields =
+            checkedZone.Fields ?? new Dictionary<string, string?>(StringComparer.Ordinal);
+        foreach ((string name, VisaPageAgreement agreement) in VisaMrz.PageAgreement(fields, v.Ocr))
+        {
+            // A part whose own digit failed is no reference for the page.
+            if (agreement.ZonePart is null
+                || (digitsOk.TryGetValue(agreement.ZonePart, out string? status) && status == Ok))
+            {
+                v.Add(name, VisaChecks[name], Confirming, agreement.Agrees, agreement.Reference);
+            }
         }
     }
 

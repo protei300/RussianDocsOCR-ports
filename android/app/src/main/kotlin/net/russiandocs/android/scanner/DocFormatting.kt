@@ -78,6 +78,8 @@ object DocFormatting {
         "BIRTHCERT_2018" to "Свидетельство о рождении (2018)",
         "BIRTHCERT_1998" to "Свидетельство о рождении (1998)",
         "MIGRATIONCARD_ALL" to "Миграционная карта",
+        "VISARUS_ALL" to "Виза РФ",
+        "VISARUS" to "Виза РФ",
         "NONE" to "Документ не распознан",
     )
 
@@ -148,6 +150,7 @@ object DocFormatting {
         "Card_series" to "Серия карты",
         "Card_number" to "Номер карты",
         "Visa_number" to "Номер визы",
+        "Invitation_number" to "Номер приглашения",
         "Visit_purpose" to "Цель визита",
         "Inviting_party" to "Приглашающая сторона",
         "Stay_from" to "Срок пребывания с",
@@ -157,10 +160,12 @@ object DocFormatting {
     private val FIELD_ORDER: List<String> = listOf(
         "Last_name_ru", "First_name_ru", "Middle_name_ru",
         "Last_name_en", "First_name_en", "Middle_name_en",
-        "Licence_number", "Reg_number", "VIN",
+        "Citizenship",
+        "Licence_number", "Visa_number", "Invitation_number", "Reg_number", "VIN",
         "Birth_date", "Sex_ru", "Sex_en", "Birth_place_ru", "Birth_place_en",
-        "Issue_date", "Expiration_date", "Issue_organisation_code",
+        "Issue_date", "Stay_from", "Stay_to", "Expiration_date", "Issue_organisation_code",
         "Issue_organization_ru", "Issue_organization_en", "Issue_place_ru",
+        "Visit_purpose", "Inviting_party",
         "Driver_class", "Living_region_ru", "Living_region_en",
         "Vehicle_make_ru", "Vehicle_make_en", "Vehicle_type", "Vehicle_category",
         "Vehicle_year", "Vehicle_color", "Body_number", "Chassis_number",
@@ -171,15 +176,24 @@ object DocFormatting {
         "Act_number", "Act_date",
         "Father_last_name_ru", "Father_first_middle_ru", "Father_birth_date",
         "Mother_last_name_ru", "Mother_first_middle_ru", "Mother_birth_date",
+        "Card_series", "Card_number",
         "MRZ",
+    )
+
+    private val MONOSPACE_FIELDS: Set<String> = setOf(
+        "MRZ", "VIN", "Licence_number", "Issue_organisation_code", "Reg_organisation_code",
+        "Visa_number", "Invitation_number", "Stay_from", "Stay_to",
     )
 
     private val prettyJson = Json { prettyPrint = true }
 
     fun docTitle(docType: String): String = DOC_TITLES[docType] ?: when {
         docType.startsWith("INN", ignoreCase = true) -> "Свидетельство ИНН"
+        docType.startsWith("VISARUS", ignoreCase = true) -> "Виза РФ"
         else -> docType
     }
+
+    fun isMonospaceField(key: String): Boolean = key in MONOSPACE_FIELDS
 
     private fun extractDocYear(docType: String): String? {
         val suffix = docType.substringAfterLast('_', missingDelimiterValue = "")
@@ -235,6 +249,7 @@ object DocFormatting {
             return when {
                 docType.startsWith("SNILS") -> "Номер СНИЛС"
                 docType.startsWith("INN", ignoreCase = true) -> "ИНН"
+                docType.startsWith("VISARUS", ignoreCase = true) -> "Номер паспорта"
                 docType.startsWith("EXTPASSPORT") -> "Номер загранпаспорта"
                 docType.startsWith("DL") -> "Номер ВУ"
                 docType.startsWith("STS") -> "Серия и номер СТС"
@@ -347,6 +362,10 @@ object DocFormatting {
                     failed.id.startsWith("SNILS") -> "Ошибка контрольного числа"
                     failed.id == "INN-2" -> "Ошибка контрольных цифр ИНН"
                     failed.id == "INN-1" -> "ИНН должен содержать 12 цифр"
+                    failed.id == "VISA-1" -> "Ошибка контрольной цифры MRZ визы"
+                    failed.id == "VISA-6" -> "Дата въезда позже даты выезда"
+                    failed.id.startsWith("VISA") ->
+                        failed.reference?.let { "Не совпало с MRZ ($it)" } ?: "Не совпало с MRZ"
                     failed.id.startsWith("DATE") -> "Проверьте формат или порядок дат"
                     else -> "Проверьте формат (${failed.id})"
                 }
@@ -430,10 +449,17 @@ object DocFormatting {
             val label = when {
                 docType.startsWith("SNILS") -> "Номер СНИЛС"
                 docType.startsWith("INN", ignoreCase = true) -> "ИНН"
+                docType.startsWith("VISARUS", ignoreCase = true) -> "Номер паспорта"
                 docType.startsWith("DL") -> "Номер ВУ"
                 else -> "Серия и номер"
             }
             presets += CopyPreset("num", label, num)
+        }
+
+        if (docType.startsWith("VISARUS", ignoreCase = true)) {
+            fields["Visa_number"]?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                presets += CopyPreset("visa_num", "Номер визы", it)
+            }
         }
 
         if (docType.startsWith("INTPASSPORT") && !docType.startsWith("INTPASSPORTADDR")) {

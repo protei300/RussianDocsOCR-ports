@@ -110,6 +110,15 @@ public object FieldChecks {
         "EXTPASSPORT" to LATIN,
     )
 
+    /** Page field of the Russian visa -> the check that compares it with the zone. */
+    private val VISA_CHECKS: Map<String, String> = mapOf(
+        "Licence_number" to "VISA-2",
+        "Birth_date" to "VISA-3",
+        "Visa_number" to "VISA-4",
+        "Sex_en" to "VISA-5",
+        "Sex_ru" to "VISA-5",
+    )
+
     /**
      * The document family the checks are defined for, or null. Order matters as in `OcrOptionsClass.make_options`:
      * the registration page and the licence back side contain the names of the families they are not. Everything
@@ -120,7 +129,7 @@ public object FieldChecks {
         if ("INTPASSPORTADDR" in label || "DLBACK" in label) {
             return null
         }
-        for (name in listOf("INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN")) {
+        for (name in listOf("INTPASSPORT", "EXTPASSPORT", "SNILS", "DL", "MIGRATIONCARD", "INN", "VISARUS")) {
             if (label.startsWith(name)) {
                 return name
             }
@@ -228,13 +237,13 @@ public object FieldChecks {
         return words.joinToString(" ")
     }
 
-    /** GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3. */
+    /** GEN-1, GEN-2, PASS-7 / DL-4, DL-2 / EXT-3, MIG-3, VISA-6. */
     private fun checkDates(v: Verdicts, fam: String, today: LocalDate) {
-        val fields = if (fam == "MIGRATIONCARD") MIGRATION_DATE_FIELDS else DATE_FIELDS
+        val fields = if (fam == "MIGRATIONCARD" || fam == "VISARUS") MIGRATION_DATE_FIELDS else DATE_FIELDS
         val dates = HashMap<String, LocalDate>()
         for (name in fields) {
             val text = v.value(name) ?: continue
-            val parsed = asDate(name, text)
+            val parsed = asDate(name, if (fam == "VISARUS") VisaMrz.visaDate(name, text) else text)
             // GEN-1: every reference date in samples/ converts, so a reading that does not is not a date.
             v.add(name, "GEN-1", REFUTING, parsed != null)
             if (parsed != null) {
@@ -242,7 +251,7 @@ public object FieldChecks {
             }
         }
 
-        if (fam == "MIGRATIONCARD") {
+        if (fam == "MIGRATIONCARD" || fam == "VISARUS") {
             val birth = dates["Birth_date"]
             val stayFrom = dates["Stay_from"]
             val stayTo = dates["Stay_to"]
@@ -253,7 +262,8 @@ public object FieldChecks {
                 v.add(listOf("Birth_date", "Stay_from"), "GEN-2", REFUTING, birth.isBefore(stayFrom))
             }
             if (stayFrom != null && stayTo != null) {
-                v.add(listOf("Stay_from", "Stay_to"), "MIG-3", REFUTING, !stayFrom.isAfter(stayTo))
+                val id = if (fam == "MIGRATIONCARD") "MIG-3" else "VISA-6"
+                v.add(listOf("Stay_from", "Stay_to"), id, REFUTING, !stayFrom.isAfter(stayTo))
             }
             return
         }
@@ -427,6 +437,23 @@ public object FieldChecks {
         }
     }
 
+    /** VISA-1 .. VISA-5 (docs/validation-checks.md, section VISARUS). */
+    private fun checkVisa(v: Verdicts, today: LocalDate) {
+        val mrzText = v.value("MRZ") ?: return
+        val checked = VisaMrz.validateVisaMrz(mrzText, today)
+        // The nationality and the sex have no digit, so for the zone as a whole
+        // the digits can refute but not confirm - as MRZ-1 for the passports.
+        v.add("MRZ", "VISA-1", REFUTING, checked.ok)
+        val digitsOk = checked.checks
+        val fields = checked.fields ?: return
+        for ((name, agreement) in VisaMrz.pageAgreement(fields, v.ocr)) {
+            // A part whose own digit failed is no reference for the page.
+            if (agreement.part == null || digitsOk[agreement.part] == OK) {
+                v.add(name, VISA_CHECKS.getValue(name), CONFIRMING, agreement.agrees, agreement.reference)
+            }
+        }
+    }
+
     /** SNILS check number over nine digits (weights 9..1, mod 101). */
     private fun snilsControl(body: String): Int {
         var total = 0
@@ -538,6 +565,9 @@ public object FieldChecks {
         checkForms(v, fam)
         if (fam == "INTPASSPORT" || fam == "EXTPASSPORT") {
             checkMrz(v, fam, today)
+        }
+        if (fam == "VISARUS") {
+            checkVisa(v, today)
         }
         if (fam == "SNILS") {
             checkSnils(v)
