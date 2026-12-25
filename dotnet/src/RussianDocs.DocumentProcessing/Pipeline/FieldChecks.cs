@@ -666,8 +666,18 @@ public static class FieldChecks
         MrzChecks.Validation checkedZone = VisaMrz.Validate(mrzText, today);
         // The nationality and the sex have no digit, so for the zone as a whole the digits can refute
         // but not confirm - as MRZ-1 for the passports.
-        v.Add("MRZ", "VISA-1", Refuting, checkedZone.Ok);
         IReadOnlyDictionary<string, string> digitsOk = checkedZone.Checks;
+        // A name area that passes its digit once 0/1 are read as O/I is a proven reading, not a doubt
+        // about the document: noted, not refuted.
+        bool repaired = checkedZone.NameRepaired
+            && digitsOk.Count > 0
+            && digitsOk.Where(kv => kv.Key != "name").All(kv => kv.Value == Ok);
+        v.Add("MRZ", "VISA-1", Refuting, checkedZone.Ok || repaired);
+        if (repaired)
+        {
+            v.Note(["MRZ"], "VISA-1",
+                "name area read with 0/1 for O/I; its check digit holds after the replacement");
+        }
         IReadOnlyDictionary<string, string?> fields =
             checkedZone.Fields ?? new Dictionary<string, string?>(StringComparer.Ordinal);
         foreach ((string name, VisaPageAgreement agreement) in VisaMrz.PageAgreement(fields, v.Ocr))

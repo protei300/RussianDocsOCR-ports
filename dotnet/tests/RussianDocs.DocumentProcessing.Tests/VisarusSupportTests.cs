@@ -406,6 +406,43 @@ public class VisarusSupportTests
     }
 
     [Test]
+    public void FieldChecks_RepairedNameIsNotedNotRefuted_AndDoesNotExcuseOtherErrors()
+    {
+        string misread = Visa.Replace("OBRAZEC<<IM8", "0BRAZEC<<1M8");
+        FieldVerdict zone = FieldChecks.Compute(With(Page, ("MRZ", misread)), "VISARUS_ALL", Today)["MRZ"];
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(zone.Status, Is.EqualTo(FieldChecks.Unchecked));
+            Assert.That(zone.Checks.Count, Is.EqualTo(1));
+            Assert.That(zone.Checks[0].Id, Is.EqualTo("VISA-1"));
+            Assert.That(zone.Checks[0].Kind, Is.EqualTo(FieldChecks.Refuting));
+            Assert.That(zone.Checks[0].Result, Is.EqualTo("ok"));
+            Assert.That(zone.Notes.Select(n => n.Id), Is.EqualTo(new[] { "VISA-1" }));
+            Assert.That(zone.Notes[0].Text,
+                Is.EqualTo("name area read with 0/1 for O/I; its check digit holds after the replacement"));
+            // Raw validation still reports the zone as failed.
+            Assert.That(VisaMrz.Validate(misread, Today).Ok, Is.False);
+            Assert.That(FieldChecks.Compute(Page, "VISARUS_ALL", Today)["MRZ"].Notes, Is.Empty);
+        });
+
+        string[] badZones =
+        [
+            Visa.Replace("OBRAZEC<<IM8", "0BRAZEK<<1M8"),
+            misread.Replace("D2P0000002", "D2P0000012"),
+        ];
+        foreach (string bad in badZones)
+        {
+            FieldVerdict entry = FieldChecks.Compute(With(Page, ("MRZ", bad)), "VISARUS_ALL", Today)["MRZ"];
+            Assert.Multiple(() =>
+            {
+                Assert.That(entry.Status, Is.EqualTo(FieldChecks.Mismatch));
+                Assert.That(entry.Notes, Is.Empty);
+            });
+        }
+    }
+
+    [Test]
     public void FieldChecks_HandlesCyrillicSexAndTwoDigitSeries24StayDates()
     {
         var ocr = new Dictionary<string, string>(StringComparer.Ordinal)

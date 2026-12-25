@@ -467,6 +467,48 @@ func TestVisarusFailedDigitTakesPartOutOfPlay(t *testing.T) {
 	}
 }
 
+func TestVisarusRepairedNameIsNotedNotRefuted(t *testing.T) {
+	misread := strings.Replace(defaultVisaZone(), "OBRAZEC<<IM8", "0BRAZEC<<1M8", 1)
+	zone := FieldChecks(with(defaultVisaPage(), "MRZ", misread), "VISARUS_ALL", visaToday)["MRZ"]
+	if zone.Status != FieldUnchecked {
+		t.Errorf("repaired MRZ status = %q, want unchecked", zone.Status)
+	}
+	if c := findCheck(t, zone, "VISA-1"); c.Kind != CheckRefuting || c.Result != checkOK {
+		t.Errorf("repaired VISA-1 = %+v, want refuting/ok", c)
+	}
+	if len(zone.Notes) != 1 || zone.Notes[0].ID != "VISA-1" ||
+		zone.Notes[0].Text != "name area read with 0/1 for O/I; its check digit holds after the replacement" {
+		t.Errorf("repaired notes = %+v, want single VISA-1 note", zone.Notes)
+	}
+	// The zone as read is still reported as failed.
+	if ValidateVisaMrz(misread, visaToday).OK {
+		t.Error("ValidateVisaMrz(misread).OK must remain false")
+	}
+	// Clean zone has no notes.
+	clean := FieldChecks(defaultVisaPage(), "VISARUS_ALL", visaToday)["MRZ"]
+	if len(clean.Notes) != 0 {
+		t.Errorf("clean MRZ notes = %+v, want empty", clean.Notes)
+	}
+
+	// Negative controls: unrepairable name or simultaneous line-2 error still fail with no notes.
+	badCases := []struct {
+		name string
+		mrz  string
+	}{
+		{"unrepairable", strings.Replace(defaultVisaZone(), "OBRAZEC<<IM8", "0BRAZEK<<1M8", 1)},
+		{"line2_error", strings.Replace(misread, "D2P0000002", "D2P0000012", 1)},
+	}
+	for _, tc := range badCases {
+		entry := FieldChecks(with(defaultVisaPage(), "MRZ", tc.mrz), "VISARUS_ALL", visaToday)["MRZ"]
+		if entry.Status != FieldMismatch {
+			t.Errorf("%s: status = %q, want mismatch", tc.name, entry.Status)
+		}
+		if len(entry.Notes) != 0 {
+			t.Errorf("%s: notes = %+v, want empty", tc.name, entry.Notes)
+		}
+	}
+}
+
 func TestVisarusSeries24TwoDigitYearsAndCyrillicSex(t *testing.T) {
 	today := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
 	ocr := ocrMap{

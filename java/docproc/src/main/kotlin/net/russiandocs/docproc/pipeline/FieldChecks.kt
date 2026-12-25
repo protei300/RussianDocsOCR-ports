@@ -443,8 +443,20 @@ public object FieldChecks {
         val checked = VisaMrz.validateVisaMrz(mrzText, today)
         // The nationality and the sex have no digit, so for the zone as a whole
         // the digits can refute but not confirm - as MRZ-1 for the passports.
-        v.add("MRZ", "VISA-1", REFUTING, checked.ok)
         val digitsOk = checked.checks
+        // A name area that passes its digit once 0/1 are read as O/I is a proven
+        // reading, not a doubt about the document: noted, not refuted.
+        val repaired = checked.nameRepaired &&
+            digitsOk.isNotEmpty() &&
+            digitsOk.all { (part, verdict) -> part == "name" || verdict == OK }
+        v.add("MRZ", "VISA-1", REFUTING, checked.ok || repaired)
+        if (repaired) {
+            v.note(
+                listOf("MRZ"),
+                "VISA-1",
+                "name area read with 0/1 for O/I; its check digit holds after the replacement",
+            )
+        }
         val fields = checked.fields ?: return
         for ((name, agreement) in VisaMrz.pageAgreement(fields, v.ocr)) {
             // A part whose own digit failed is no reference for the page.

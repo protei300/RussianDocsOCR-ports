@@ -308,6 +308,34 @@ class VisaSupportTests {
     }
 
     @Test
+    fun repairedNameIsNotedNotRefutedAndDoesNotExcuseOtherErrors() {
+        val misread = visa.replace("OBRAZEC<<IM8", "0BRAZEC<<1M8")
+        val zone = FieldChecks.fieldChecks(page + ("MRZ" to misread), "VISARUS_ALL", today).getValue("MRZ")
+        assertEquals(UNCHECKED, zone.status)
+        assertEquals(1, zone.checks.size)
+        assertEquals("VISA-1", zone.checks[0].id)
+        assertEquals("refuting", zone.checks[0].kind)
+        assertEquals("ok", zone.checks[0].result)
+        assertEquals(listOf("VISA-1"), zone.notes.map { it.id })
+        assertEquals(
+            "name area read with 0/1 for O/I; its check digit holds after the replacement",
+            zone.notes[0].text,
+        )
+        // Raw validation still reports the zone as failed.
+        assertFalse(VisaMrz.validateVisaMrz(misread, today).ok)
+        assertTrue(FieldChecks.fieldChecks(page, "VISARUS_ALL", today).getValue("MRZ").notes.isEmpty())
+
+        for (bad in listOf(
+            visa.replace("OBRAZEC<<IM8", "0BRAZEK<<1M8"),
+            misread.replace("D2P0000002", "D2P0000012"),
+        )) {
+            val entry = FieldChecks.fieldChecks(page + ("MRZ" to bad), "VISARUS_ALL", today).getValue("MRZ")
+            assertEquals(MISMATCH, entry.status)
+            assertTrue(entry.notes.isEmpty())
+        }
+    }
+
+    @Test
     fun twoDigitYearsOfSeries24AndCyrillicSex() {
         val ocr = mapOf(
             "MRZ" to visa,
